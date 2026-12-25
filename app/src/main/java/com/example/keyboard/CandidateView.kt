@@ -18,6 +18,7 @@ import android.view.View
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
 import com.example.R
+import com.example.TapGate
 
 /**
  * Barra superior do teclado, no layout da referência do Gboard:
@@ -106,6 +107,7 @@ class CandidateView @JvmOverloads constructor(
     private var pressedHit = Hit.NONE
     private var pressedIndex = -1
     private var downTime = 0L
+    private var lastSuggestionMs = -SUGGESTION_LOCK_MS
     private var longPressDone = false
     private var dragFromIndex = -1
 
@@ -381,12 +383,16 @@ class CandidateView @JvmOverloads constructor(
                 downTime = SystemClock.uptimeMillis()
                 longPressDone = false
                 dragFromIndex = -1
-                val hit = hitTest(x, y)
+                var hit = hitTest(x, y)
+                // Anti toque duplo: mesma janela global das teclas
+                if (hit.first != Hit.NONE && !TapGate.shared.accept(downTime)) hit = Hit.NONE to -1
+                // Depois de escolher uma palavra a barra muda sob o dedo: trava extra
+                if (hit.first == Hit.SUGGESTION && downTime - lastSuggestionMs < SUGGESTION_LOCK_MS) hit = Hit.NONE to -1
                 pressedHit = hit.first
                 pressedIndex = hit.second
                 if (pressedHit == Hit.TOOL) dragFromIndex = pressedIndex
                 invalidate()
-                return pressedHit != Hit.NONE
+                return true
             }
 
             MotionEvent.ACTION_MOVE -> {
@@ -424,7 +430,10 @@ class CandidateView @JvmOverloads constructor(
                     Hit.PILL -> if (fired) {
                         if (autofillLabel != null) onAutofillClick?.invoke() else onScreenshotClick?.invoke()
                     }
-                    Hit.SUGGESTION -> if (fired) suggestions.getOrNull(pressedIndex)?.let { onSuggestionClickListener?.invoke(it) }
+                    Hit.SUGGESTION -> if (fired) suggestions.getOrNull(pressedIndex)?.let {
+                        lastSuggestionMs = SystemClock.uptimeMillis()
+                        onSuggestionClickListener?.invoke(it)
+                    }
                     Hit.TOOL -> if (fired && dragFromIndex >= 0 && elapsed() < LONG_PRESS_MS) {
                         onToolbarActionClickListener?.invoke(toolActions[pressedIndex])
                     }
@@ -467,6 +476,7 @@ class CandidateView @JvmOverloads constructor(
 
     companion object {
         private const val LONG_PRESS_MS = 450L
+        private const val SUGGESTION_LOCK_MS = 350L
         private val TOOL_ACTIONS = listOf(
             ToolbarAction.CURSOR, ToolbarAction.CLIPBOARD, ToolbarAction.TRANSLATE, ToolbarAction.SETTINGS
         )

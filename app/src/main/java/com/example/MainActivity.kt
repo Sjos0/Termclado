@@ -48,6 +48,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.guardTaps()
         prefs = KeyboardPreferences(this)
 
         if (intent?.getBooleanExtra("request_mic_permission", false) == true) {
@@ -300,7 +301,7 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
             }
             .setNegativeButton("Fechar", null)
-            .show()
+            .show().guardTaps()
     }
 
     private fun showPreferencesDialog() {
@@ -349,7 +350,7 @@ class MainActivity : Activity() {
             .setTitle("Preferências")
             .setView(container)
             .setPositiveButton("Pronto", null)
-            .show()
+            .show().guardTaps()
     }
 
     private fun showThemeDialog() {
@@ -357,7 +358,7 @@ class MainActivity : Activity() {
             .setTitle("Tema do Teclado")
             .setMessage("Tema Escuro Dinâmico de Alto Contraste\n\n• Fundo grafite profundo (#172227) e teclas bem definidas (#2A373E).\n• Consumo mínimo de energia em telas OLED e LCD.\n• Destaques em azul cobalto para melhor visibilidade e conforto visual.")
             .setPositiveButton("OK", null)
-            .show()
+            .show().guardTaps()
     }
 
     private fun showCorrectionsDialog() {
@@ -388,7 +389,7 @@ class MainActivity : Activity() {
             .setTitle("Correção de Texto")
             .setView(container)
             .setPositiveButton("Pronto", null)
-            .show()
+            .show().guardTaps()
     }
 
     private fun showSymbolsDialog() {
@@ -396,7 +397,7 @@ class MainActivity : Activity() {
             .setTitle("Símbolos e Layout")
             .setMessage("Acesso Fácil aos Símbolos\n\n1. Tecla '?123' na linha inferior (canto esquerdo): alterna diretamente para os números e símbolos.\n2. Botão '?123' na barra de ferramentas superior: atalho rápido na barra de sugestões.\n3. Tecla '=\\<': abre mais símbolos matemáticos e especiais (moedas, colchetes, etc.).\n4. Toque longo no ponto (.): abre menu rápido com '!', '?', '@', '-', '_', '/'.")
             .setPositiveButton("Entendido", null)
-            .show()
+            .show().guardTaps()
     }
 
     private fun showDictionaryDialog() {
@@ -404,7 +405,7 @@ class MainActivity : Activity() {
             .setTitle("Dicionário Offline")
             .setMessage("Dicionário de Alta Eficiência PT-BR\n\n• 100% offline e armazenado localmente no aplicativo.\n• Formato binário ultra-compacto indexado por buckets O(1).\n• Baseado no vocabulário oficial pt-BR do Projeto Vero (LGPLv3/MPL).\n• Carregamento instantâneo via Rust nativo / Kotlin puro.")
             .setPositiveButton("OK", null)
-            .show()
+            .show().guardTaps()
     }
 
     private fun confirmClearLearning() {
@@ -416,7 +417,7 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "Aprendizado apagado", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Cancelar", null)
-            .show()
+            .show().guardTaps()
     }
 
     private fun showPrivacyDialog() {
@@ -424,7 +425,7 @@ class MainActivity : Activity() {
             .setTitle("Privacidade e Segurança")
             .setMessage("Privacidade\n\n• O teclado não grava histórico. Nenhum texto digitado é registrado ou compartilhado.\n• A digitação por voz é opcional: ela só funciona se você configurar sua chave da Groq, e nesse caso o áudio gravado é enviado à Groq para transcrição.\n• A verificação de atualizações acessa o GitHub Releases, no máximo a cada 12 horas enquanto você usa o teclado, ou quando você toca em verificar.\n• Capturas de tela: só se você conceder a permissão de fotos. O teclado lê apenas a captura mais recente (nome e data) para mostrar na barra. A imagem só vai ao app que você está usando, e só quando você toca na pílula. Nada sai do aparelho por essa via.")
             .setPositiveButton("OK", null)
-            .show()
+            .show().guardTaps()
     }
 
     private fun showAboutDialog() {
@@ -432,7 +433,7 @@ class MainActivity : Activity() {
             .setTitle("Sobre o Termclado")
             .setMessage("Termclado v${BuildConfig.VERSION_NAME}\n\n• Desenvolvido para celulares com menos de 1 GB de RAM e 16 GB de armazenamento.\n• Consumo PSS real < 10 MB de RAM.\n• Algoritmo de tolerância a toque rápido para 0ms de latência.\n• Compatível com Android 8.0 (API 26) ou superior.")
             .setPositiveButton("Fechar", null)
-            .show()
+            .show().guardTaps()
     }
 
     private fun checkAppUpdates(showFeedbackIfLatest: Boolean) {
@@ -458,7 +459,7 @@ class MainActivity : Activity() {
                             .setTitle("Aplicativo Atualizado")
                             .setMessage("Você já está na versão mais recente (v${result.currentVersion}).")
                             .setPositiveButton("OK", null)
-                            .show()
+                            .show().guardTaps()
                     }
                 }
                 is UpdateChecker.UpdateResult.Error -> {
@@ -467,7 +468,7 @@ class MainActivity : Activity() {
                             .setTitle("Status das Atualizações")
                             .setMessage("Versão instalada: v${BuildConfig.VERSION_NAME}\n\nStatus: ${result.message}")
                             .setPositiveButton("OK", null)
-                            .show()
+                            .show().guardTaps()
                     }
                 }
             }
@@ -502,7 +503,7 @@ class MainActivity : Activity() {
                     }
                 }
                 .setNegativeButton("Agora não", null)
-                .show()
+                .show().guardTaps()
             return
         }
         showDownloadProgress(result, apkUrl)
@@ -537,6 +538,7 @@ class MainActivity : Activity() {
             .setNegativeButton("Cancelar") { _, _ -> downloadCancelled = true }
             .create()
         dialog.show()
+        dialog.guardTaps()
 
         CoroutineScope(Dispatchers.IO).launch {
             val appContext = applicationContext
@@ -593,7 +595,7 @@ class MainActivity : Activity() {
             .setMessage("$message\n\nNada ficou salvo no celular. Toque em \"Tentar de novo\" para baixar outra vez.")
             .setPositiveButton("Tentar de novo") { _, _ -> startInAppUpdate(result) }
             .setNegativeButton("Fechar", null)
-            .show()
+            .show().guardTaps()
     }
 
     private fun mbText(bytes: Long): String = String.format("%.1f MB", bytes / 1048576.0)
@@ -668,6 +670,7 @@ class MainActivity : Activity() {
             .create()
 
         dialog.show()
+        dialog.guardTaps()
 
         // Largura responsiva: ~92% da tela, no máximo ~420 dp (tablets).
         dialog.window?.let { w ->
@@ -821,7 +824,7 @@ class MainActivity : Activity() {
                 Toast.makeText(this, if (prefs.groqApiKey.isNotBlank()) "Chave salva" else "Chave removida", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Cancelar", null)
-            .show()
+            .show().guardTaps()
     }
 
     private fun requestShotsPermission() {

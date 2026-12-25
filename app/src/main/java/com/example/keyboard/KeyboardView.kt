@@ -22,7 +22,6 @@ import android.util.AttributeSet
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewConfiguration
 
 class KeyboardView @JvmOverloads constructor(
     context: Context,
@@ -32,7 +31,8 @@ class KeyboardView @JvmOverloads constructor(
 
     interface OnKeyboardActionListener {
         fun onKey(code: Int, text: String?)
-        fun onReplaceKey(text: String)
+        fun onAccentKey()
+        fun onEmojiKey()
         fun onActionKey()
         fun onBackspace()
         fun onShift()
@@ -49,7 +49,9 @@ class KeyboardView @JvmOverloads constructor(
         const val CODE_MODE_CHANGE = -4
         const val CODE_MORE_SYMBOLS = -5
         const val CODE_EMOJI = -6
+        const val CODE_ACCENT = -7
         const val CODE_SPACE = 32
+        private const val ACCENT_MIN_INTERVAL_MS = 200L
 
         const val SHIFT_OFF = 0
         const val SHIFT_ON = 1
@@ -89,6 +91,16 @@ class KeyboardView @JvmOverloads constructor(
         }
 
     var vibrateEnabled: Boolean = false
+
+    /** Próxima variação da última letra (ex.: "é" ou "É"); null = não há o que acentuar. */
+    var accentPreview: String? = null
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+    private var lastAccentMs = 0L
 
     fun applyPalette(p: KeyboardTheme.Palette) {
         backgroundPaint.color = p.background
@@ -162,20 +174,11 @@ class KeyboardView @JvmOverloads constructor(
         color = Color.parseColor("#FFFFFF")
         style = Paint.Style.FILL
     }
-    private val popupBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#1B2327")
-        style = Paint.Style.FILL
-        setShadowLayer(16f, 0f, 8f, Color.parseColor("#90000000"))
-    }
-
     // Objetos reutilizáveis para desenho (Zero Garbage Collection para digitação contínua)
-    private val tempRect = RectF()
-    private val tempPath = Path()
 
     data class Key(
         val code: Int,
         var label: String,
-        val accents: List<String> = emptyList(),
         val widthWeight: Float = 1.0f,
         val isSpecial: Boolean = false,
         val isAction: Boolean = false,
@@ -188,20 +191,12 @@ class KeyboardView @JvmOverloads constructor(
     private data class PointerInfo(
         var key: Key,
         var startX: Float,
-        var startY: Float,
-        var isLongPressTriggered: Boolean = false
+        var startY: Float
     )
 
     private val activePointers = HashMap<Int, PointerInfo>()
     // Rastreamento de ponteiros por tecla (um dedo por tecla)
     private val activeByKey = HashMap<Key, Int>()
-
-    // Popup de acentos e caracteres secundários
-    private var popupActive = false
-    private var popupKey: Key? = null
-    private val popupRects = ArrayList<Pair<String, RectF>>()
-    private var selectedPopupIndex = -1
-    private var popupPointerId = -1
 
     private val handler = Handler(Looper.getMainLooper())
     private var backspaceDelay = 350L
@@ -211,22 +206,6 @@ class KeyboardView @JvmOverloads constructor(
             triggerKeyVibration()
             backspaceDelay = (backspaceDelay * 0.82).toLong().coerceAtLeast(25L)
             handler.postDelayed(this, backspaceDelay)
-        }
-    }
-
-    private var pendingLongPressPointerId: Int = -1
-    private val longPressDelay = (ViewConfiguration.getLongPressTimeout() * 0.9).toLong().coerceAtLeast(420L)
-    private val longPressRunnable = Runnable {
-        val info = activePointers[pendingLongPressPointerId]
-        if (info != null && info.key.accents.isNotEmpty()) {
-            info.isLongPressTriggered = true
-            popupActive = true
-            popupKey = info.key
-            popupPointerId = pendingLongPressPointerId
-            selectedPopupIndex = -1
-            calculatePopupLayout(info.key)
-            triggerKeyVibration()
-            invalidate()
         }
     }
 
@@ -352,20 +331,20 @@ class KeyboardView @JvmOverloads constructor(
         val row2 = listOf(
             Key('q'.code, "q"),
             Key('w'.code, "w"),
-            Key('e'.code, "e", accents = listOf("é", "ê", "è", "ë")),
+            Key('e'.code, "e"),
             Key('r'.code, "r"),
             Key('t'.code, "t"),
             Key('y'.code, "y"),
-            Key('u'.code, "u", accents = listOf("ú", "ü", "ù", "û")),
-            Key('i'.code, "i", accents = listOf("í", "ì", "î", "ï")),
-            Key('o'.code, "o", accents = listOf("ó", "ô", "õ", "ò", "ö")),
+            Key('u'.code, "u"),
+            Key('i'.code, "i"),
+            Key('o'.code, "o"),
             Key('p'.code, "p")
         )
 
         // Linha 3: a s d f g h j k l (9 teclas com recuo idêntico à imagem de referência)
         val row3 = listOf(
-            Key('a'.code, "a", accents = listOf("á", "à", "â", "ã", "ä")),
-            Key('s'.code, "s", accents = listOf("ß")),
+            Key('a'.code, "a"),
+            Key('s'.code, "s"),
             Key('d'.code, "d"),
             Key('f'.code, "f"),
             Key('g'.code, "g"),
@@ -380,10 +359,10 @@ class KeyboardView @JvmOverloads constructor(
             Key(CODE_SHIFT, "⇧", widthWeight = 1.56f, isSpecial = true),
             Key('z'.code, "z"),
             Key('x'.code, "x"),
-            Key('c'.code, "c", accents = listOf("ç")),
+            Key('c'.code, "c"),
             Key('v'.code, "v"),
             Key('b'.code, "b"),
-            Key('n'.code, "n", accents = listOf("ñ")),
+            Key('n'.code, "n"),
             Key('m'.code, "m"),
             Key(CODE_BACKSPACE, "⌫", widthWeight = 1.56f, isSpecial = true)
         )
@@ -392,9 +371,10 @@ class KeyboardView @JvmOverloads constructor(
         val row5 = listOf(
             Key(CODE_MODE_CHANGE, "?123", widthWeight = 1.55f, isSpecial = true),
             Key(','.code, ",", widthWeight = 1.0f, isSpecial = true),
-            Key(CODE_EMOJI, "😊", accents = listOf("😊", "😂", "❤️", "👍", "👏", "🙏", "😍", "🔥", "🎉", "😎"), widthWeight = 1.0f, isSpecial = true, isEmoji = true),
-            Key(CODE_SPACE, "espaço", widthWeight = 4.38f),
-            Key('.'.code, ".", widthWeight = 1.0f, isSpecial = true, accents = listOf("!", "?", "@", "-", "_", "/")),
+            Key(CODE_EMOJI, "😊", widthWeight = 1.0f, isSpecial = true, isEmoji = true),
+            Key(CODE_SPACE, "espaço", widthWeight = 3.38f),
+            Key(CODE_ACCENT, "´", widthWeight = 1.0f, isSpecial = true),
+            Key('.'.code, ".", widthWeight = 1.0f, isSpecial = true),
             Key(CODE_ENTER, "action", widthWeight = 1.58f, isAction = true)
         )
 
@@ -410,7 +390,7 @@ class KeyboardView @JvmOverloads constructor(
         )
         // Linha 2: Símbolos primários
         val row2 = listOf(
-            Key('@'.code, "@"), Key('#'.code, "#"), Key('$'.code, "$", accents = listOf("R$", "€", "£")),
+            Key('@'.code, "@"), Key('#'.code, "#"), Key('$'.code, "$"),
             Key('%'.code, "%"), Key('&'.code, "&"), Key('-'.code, "-"), Key('+'.code, "+"),
             Key('('.code, "("), Key(')'.code, ")"), Key('/'.code, "/")
         )
@@ -487,7 +467,7 @@ class KeyboardView @JvmOverloads constructor(
 
             val paint = when {
                 key.isAction -> if (isPressed) actionPressedPaint else actionKeyPaint
-                isPressed && !popupActive -> pressedKeyPaint
+                isPressed -> pressedKeyPaint
                 key.code == CODE_MODE_CHANGE -> symbolKeyPaint
                 key.isSpecial -> specialKeyPaint
                 else -> keyPaint
@@ -505,6 +485,11 @@ class KeyboardView @JvmOverloads constructor(
                 CODE_EMOJI -> drawKeyIcon(canvas, key.rect, iconEmoji, Color.parseColor("#D9DBDC"))
                 CODE_SPACE -> {
                     // Barra de espaço limpa
+                }
+                CODE_ACCENT -> {
+                    specialTextPaint.textSize = key.rect.height() * 0.55f
+                    val y = key.rect.centerY() - (specialTextPaint.descent() + specialTextPaint.ascent()) / 2
+                    canvas.drawText(accentPreview ?: "´~", key.rect.centerX(), y, specialTextPaint)
                 }
                 else -> {
                     val isSpecialText = key.isSpecial || key.label.length > 1
@@ -524,10 +509,6 @@ class KeyboardView @JvmOverloads constructor(
             }
         }
 
-        // Desenhar popup de acentos se ativo
-        if (popupActive && popupKey != null && popupRects.isNotEmpty()) {
-            drawPopup(canvas)
-        }
     }
 
     // Ícones originais do Material Icons (ver res/drawable/ic_kb_*)
@@ -563,61 +544,6 @@ class KeyboardView @JvmOverloads constructor(
         return false
     }
 
-    /**
-     * Acentos do popup em maiúscula quando a tecla está em maiúscula, seja pelo estado do shift
-     * (inclusive caps lock) ou pelo rótulo que a tecla mostra na tela. Assim "E" com acento vira "É".
-     */
-    private fun isUpperPopup(key: Key): Boolean =
-        shiftState != SHIFT_OFF || key.label.firstOrNull()?.isUpperCase() == true
-
-    private fun calculatePopupLayout(key: Key) {
-        popupRects.clear()
-        val count = key.accents.size
-        val itemWidth = key.rect.width().coerceAtLeast(64f)
-        val itemHeight = key.rect.height()
-        val totalWidth = count * itemWidth
-
-        var startX = key.rect.centerX() - (totalWidth / 2f)
-        if (startX < 8f) startX = 8f
-        if (startX + totalWidth > width - 8f) startX = width - totalWidth - 8f
-        val popupY = key.rect.top - itemHeight - 12f
-
-        for (i in 0 until count) {
-            val charText = if (isUpperPopup(key) && key.accents[i].length == 1 && Character.isLetter(key.accents[i][0])) {
-                key.accents[i].uppercase()
-            } else {
-                key.accents[i]
-            }
-            val rect = RectF(
-                startX + (i * itemWidth),
-                popupY,
-                startX + ((i + 1) * itemWidth),
-                popupY + itemHeight
-            )
-            popupRects.add(Pair(charText, rect))
-        }
-    }
-
-    private fun drawPopup(canvas: Canvas) {
-        if (popupRects.isEmpty()) return
-        val first = popupRects.first().second
-        val last = popupRects.last().second
-        tempRect.set(first.left - 6f, first.top - 6f, last.right + 6f, last.bottom + 6f)
-
-        canvas.drawRoundRect(tempRect, 18f, 18f, popupBgPaint)
-
-        for (i in popupRects.indices) {
-            val (symbol, rect) = popupRects[i]
-            if (i == selectedPopupIndex) {
-                canvas.drawRoundRect(rect, 12f, 12f, actionKeyPaint)
-            }
-            textPaint.color = Color.WHITE
-            textPaint.textSize = rect.height() * 0.42f
-            val textY = rect.centerY() - ((textPaint.descent() + textPaint.ascent()) / 2)
-            canvas.drawText(symbol, rect.centerX(), textY, textPaint)
-        }
-    }
-
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val actionMasked = event.actionMasked
         val actionIndex = event.actionIndex
@@ -628,10 +554,6 @@ class KeyboardView @JvmOverloads constructor(
                 val x = event.getX(actionIndex)
                 val y = event.getY(actionIndex)
                 val key = findKey(x, y)
-
-                // Em digitação rápida com múltiplos dedos, cancela qualquer long-press anterior
-                handler.removeCallbacks(longPressRunnable)
-                pendingLongPressPointerId = -1
 
                 if (key != null) {
                     val now = SystemClock.uptimeMillis()
@@ -644,6 +566,12 @@ class KeyboardView @JvmOverloads constructor(
                     // 2. Anti toque duplo global (80 ms), para qualquer tecla, inclusive "?123" e "ABC"
                     if (!TapGate.shared.accept(now)) {
                         return true
+                    }
+
+                    // A tecla de acento avança um passo por toque: intervalo maior contra o toque fantasma
+                    if (key.code == CODE_ACCENT) {
+                        if (now - lastAccentMs < ACCENT_MIN_INTERVAL_MS) return true
+                        lastAccentMs = now
                     }
 
                     // Registra aceitação da tecla
@@ -668,90 +596,39 @@ class KeyboardView @JvmOverloads constructor(
                         CODE_MORE_SYMBOLS -> {
                             keyboardMode = if (keyboardMode == MODE_SYMBOLS) MODE_MORE_SYMBOLS else MODE_SYMBOLS
                         }
-                        CODE_EMOJI -> {
-                            listener?.onKey(key.code, "😊")
-                        }
+                        CODE_EMOJI -> listener?.onEmojiKey()
+                        CODE_ACCENT -> listener?.onAccentKey()
                         CODE_SPACE -> listener?.onKey(CODE_SPACE, " ")
                         else -> {
                             listener?.onKey(key.code, key.label)
                         }
                     }
 
-                    // Apenas programa long-press se não houver múltiplos dedos ativos rapidamente
-                    if (key.accents.isNotEmpty() && activePointers.size == 1) {
-                        pendingLongPressPointerId = pointerId
-                        handler.postDelayed(longPressRunnable, longPressDelay)
-                    }
-
                     invalidate()
-                }
-                return true
-            }
-
-            MotionEvent.ACTION_MOVE -> {
-                if (popupActive && pointerId == popupPointerId) {
-                    val x = event.getX(actionIndex)
-                    val y = event.getY(actionIndex)
-                    var newIndex = -1
-                    for (i in popupRects.indices) {
-                        if (popupRects[i].second.contains(x, y)) {
-                            newIndex = i
-                            break
-                        }
-                    }
-                    if (newIndex != selectedPopupIndex) {
-                        selectedPopupIndex = newIndex
-                        invalidate()
-                    }
                 }
                 return true
             }
 
             MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
-                handler.removeCallbacks(longPressRunnable)
-                handler.removeCallbacks(backspaceRunnable)
-
-                val info = activePointers[pointerId]
+                val info = activePointers.remove(pointerId)
                 if (info != null) {
                     activeByKey.remove(info.key)
+                    // Só o dedo do backspace encerra a repetição
+                    if (info.key.code == CODE_BACKSPACE) handler.removeCallbacks(backspaceRunnable)
                 }
-
-                if (popupActive && pointerId == popupPointerId) {
-                    if (selectedPopupIndex >= 0 && selectedPopupIndex < popupRects.size) {
-                        val chosen = popupRects[selectedPopupIndex].first
-                        listener?.onReplaceKey(chosen)
-                    }
-                    popupActive = false
-                    popupKey = null
-                    selectedPopupIndex = -1
-                    popupPointerId = -1
-                    activePointers.remove(pointerId)
-                    invalidate()
-                    return true
-                }
-
-                activePointers.remove(pointerId)
-
                 if (actionMasked == MotionEvent.ACTION_UP) {
+                    handler.removeCallbacks(backspaceRunnable)
                     activePointers.clear()
                     activeByKey.clear()
-                    popupActive = false
-                    popupKey = null
-                    selectedPopupIndex = -1
                 }
-
                 invalidate()
                 return true
             }
 
             MotionEvent.ACTION_CANCEL -> {
-                handler.removeCallbacks(longPressRunnable)
                 handler.removeCallbacks(backspaceRunnable)
                 activePointers.clear()
                 activeByKey.clear()
-                popupActive = false
-                popupKey = null
-                selectedPopupIndex = -1
                 invalidate()
                 return true
             }
@@ -797,6 +674,6 @@ class KeyboardView @JvmOverloads constructor(
         }
 
         // Se a distância for razoável (até 64px do teclado), seleciona a tecla mais próxima
-        return if (minDistanceSq <= 4096f) closestKey else keys.firstOrNull()
+        return if (minDistanceSq <= 4096f) closestKey else null
     }
 }

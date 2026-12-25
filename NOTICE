@@ -22,3 +22,5 @@ A lista de palavras (scripts/data/palavras_pt_br.tsv) e o dicionário binário (
 Anotações de emoji em português (scripts e assets/emoji_pt_br.tsv): Unicode CLDR, licença Unicode License v3 (https://www.unicode.org/license.txt).
 
 Ícones de interface: Material Icons (Google), licença Apache 2.0 (https://github.com/google/material-design-icons). Os arquivos res/drawable/ic_kb_*.xml e ic_settings_*.xml são cópias desses ícones.
+
+- Emojis: lista do pacote unicode-emoji-json 0.8.0 (MIT).
