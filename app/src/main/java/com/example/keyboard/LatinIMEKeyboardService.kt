@@ -155,10 +155,12 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         emojiPanel = EmojiPanelView(this).apply {
             visibility = android.view.View.GONE
             onEmoji = { emoji ->
+                commitComposingText()
                 pushUndoInsert(emoji)
                 currentInputConnection?.commitText(emoji, 1)
             }
-            onBack = { showMorePanel() }
+            onBack = { showKeyboardPanel() }
+            onDelete = { onBackspace() }
         }
 
         contentFrame = FrameLayout(this).apply {
@@ -201,6 +203,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         previousWord = ""
         selStart = -1
         selEnd = -1
+        lastDirectChar = null
         clearAutofill()
         lastAutoCorrection = null
         // Campo novo: a barra mostra as previsões iniciais, sem resto da palavra anterior
@@ -218,6 +221,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         selStart = newSelStart
         selEnd = newSelEnd
+        refreshAccentKey()
         if (composingWord.isEmpty()) return
         val ic = currentInputConnection ?: return
         val before = ic.getTextBeforeCursor(composingWord.length, 0)?.toString().orEmpty()
@@ -293,8 +297,13 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         if (isDirectInput()) {
             if (code == KeyboardView.CODE_SPACE) {
                 ic.commitText(" ", 1)
+                lastDirectChar = null
+                refreshAccentKey()
             } else if (text != null) {
-                ic.commitText(if (keyboardView.shiftState != KeyboardView.SHIFT_OFF) text.uppercase() else text.lowercase(), 1)
+                val typed = if (keyboardView.shiftState != KeyboardView.SHIFT_OFF) text.uppercase() else text.lowercase()
+                ic.commitText(typed, 1)
+                lastDirectChar = typed.lastOrNull()
+                refreshAccentKey()
                 if (keyboardView.shiftState == KeyboardView.SHIFT_ON) keyboardView.shiftState = KeyboardView.SHIFT_OFF
             }
             return
@@ -313,6 +322,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             }
 
             if (Character.isLetter(code)) {
+                if (composingWord.isEmpty()) accentedByHand = false
                 composingWord.append(charToInsert)
                 ic.setComposingText(composingWord.toString(), 1)
                 updateCandidates()
@@ -329,17 +339,49 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         }
     }
 
-    override fun onReplaceKey(text: String) {
+    /** Última letra digitada no terminal, onde não dá para ler o texto antes do cursor. */
+    private var lastDirectChar: Char? = null
+    /** O usuário acentuou a palavra à mão: a autocorreção não mexe nela. */
+    private var accentedByHand = false
+
+    private fun charBeforeCursor(): Char? = when {
+        isDirectInput() -> lastDirectChar
+        composingWord.isNotEmpty() -> composingWord.last()
+        selStart >= 0 && selEnd > selStart -> null
+        else -> currentInputConnection?.getTextBeforeCursor(1, 0)?.lastOrNull()
+    }
+
+    private fun refreshAccentKey() {
+        if (::keyboardView.isInitialized) {
+            keyboardView.accentPreview = charBeforeCursor()?.let { AccentCycle.next(it) }?.toString()
+        }
+    }
+
+    override fun onAccentKey() {
         val ic = currentInputConnection ?: return
-        if (composingWord.isNotEmpty()) {
-            composingWord.deleteCharAt(composingWord.length - 1)
-            composingWord.append(text)
+        val next = charBeforeCursor()?.let { AccentCycle.next(it) } ?: return
+        lastAutoCorrection = null
+        if (isDirectInput()) {
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            ic.commitText(next.toString(), 1)
+            lastDirectChar = next
+        } else if (composingWord.isNotEmpty()) {
+            composingWord.setCharAt(composingWord.length - 1, next)
+            accentedByHand = true
             ic.setComposingText(composingWord.toString(), 1)
             updateCandidates()
         } else {
+            ic.beginBatchEdit()
             ic.deleteSurroundingText(1, 0)
-            ic.commitText(text, 1)
+            ic.commitText(next.toString(), 1)
+            ic.endBatchEdit()
         }
+        refreshAccentKey()
+    }
+
+    override fun onEmojiKey() {
+        commitComposingText()
+        showEmojiPanel()
     }
 
     private fun handleSpace() {
@@ -350,7 +392,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             var wordToCommit = typed
 
             // Correção automática conservadora
-            if (prefs.autoCorrection) {
+            if (prefs.autoCorrection && !accentedByHand) {
                 val correction = NativeEngine.getAutoCorrection(previousWord, typed)
                 if (correction != null && !correction.equals(typed, ignoreCase = true)) {
                     wordToCommit = correction
@@ -375,6 +417,8 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         val ic = currentInputConnection ?: return
         if (isDirectInput()) {
             composingWord.setLength(0)
+            lastDirectChar = null
+            refreshAccentKey()
             sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
             return
         }
@@ -570,6 +614,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
 
     private fun updateCandidates() {
         if (!::candidateView.isInitialized) return
+        refreshAccentKey()
         if (isDirectInput()) {
             candidateView.setSuggestions(emptyList(), composing = false)
             return
@@ -907,6 +952,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
 
     private fun showEmojiPanel() {
         panelMode = PanelMode.EMOJI
+        emojiPanel.arm()
         keyboardView.visibility = android.view.View.GONE
         morePanel.visibility = android.view.View.GONE
         emojiPanel.visibility = android.view.View.VISIBLE
