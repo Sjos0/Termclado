@@ -41,7 +41,7 @@ class CandidateView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : View(context, attrs, defStyleAttr) {
 
-    enum class ToolbarAction { MENU, CURSOR, CLIPBOARD, TRANSLATE, SETTINGS, MIC, UNDO, THEME, SHARE }
+    enum class ToolbarAction { MENU, CURSOR, CLIPBOARD, TRANSLATE, SETTINGS, MIC, UNDO, THEME, SHARE, REDO }
 
     var onSuggestionClickListener: ((String) -> Unit)? = null
     var onToolbarActionClickListener: ((ToolbarAction) -> Unit)? = null
@@ -70,6 +70,35 @@ class CandidateView @JvmOverloads constructor(
     // #44: rótulo da sugestão de autopreenchimento (null = nenhuma)
     private var autofillLabel: String? = null
     var onAutofillClick: (() -> Unit)? = null
+    var onPillDismiss: (() -> Unit)? = null
+
+    /** Refazer surge ao lado do Desfazer só quando há o que refazer. */
+    var redoVisible = false
+        set(value) {
+            if (field != value) {
+                field = value
+                calculateLayout()
+                invalidate()
+            }
+        }
+
+    /** Painel do cursor: a barra fica só com o X e o microfone. */
+    var bare = false
+        set(value) {
+            field = value
+            calculateLayout()
+            invalidate()
+        }
+
+    private val dismissRect = RectF()
+    private var showingTools = false
+    private var toolsShownMs = 0L
+
+    private fun shownTools(): List<ToolbarAction> {
+        val i = toolActions.indexOf(ToolbarAction.UNDO)
+        if (!redoVisible || i < 0) return toolActions
+        return toolActions.toMutableList().apply { add(i + 1, ToolbarAction.REDO) }
+    }
 
     fun setAutofillPill(label: String?) {
         autofillLabel = label
@@ -95,7 +124,7 @@ class CandidateView @JvmOverloads constructor(
     private val sideSlotDp = 45f
 
     // ---- Estado de toque ----
-    private enum class Hit { NONE, GRID, MIC, PILL, SUGGESTION, TOOL }
+    private enum class Hit { NONE, GRID, MIC, PILL, DISMISS, SUGGESTION, TOOL }
 
     private var pressedHit = Hit.NONE
     private var pressedIndex = -1
@@ -155,6 +184,7 @@ class CandidateView @JvmOverloads constructor(
         iconMap[ToolbarAction.UNDO] = loadTinted(R.drawable.ic_kb_undo)
         iconMap[ToolbarAction.THEME] = loadTinted(R.drawable.ic_kb_palette)
         iconMap[ToolbarAction.SHARE] = loadTinted(R.drawable.ic_kb_share)
+        iconMap[ToolbarAction.REDO] = loadTinted(R.drawable.ic_kb_redo)
     }
 
     private fun loadTinted(resId: Int): Drawable? {
@@ -255,18 +285,29 @@ class CandidateView @JvmOverloads constructor(
         toolRects.clear()
         pillRect.setEmpty()
 
-        if (toolsOpen) {
-            for (i in toolActions.indices) {
-                val cx = slotCenter(i + 1)
-                toolRects.add(RectF(cx - step / 2f, 0f, cx + step / 2f, h))
+        dismissRect.setEmpty()
+        val pill = !toolsOpen && !composing && (autofillLabel != null || screenshotLabel != null)
+        val tools = !bare && !pill && (toolsOpen || !composing)
+        if (tools && !showingTools) toolsShownMs = SystemClock.uptimeMillis()
+        showingTools = tools
+        if (bare) return
+
+        if (tools) {
+            val shown = shownTools()
+            val divisions = maxOf(ToolbarLayout.MAX, shown.size) + 1
+            val gap = (slotCenter(5) - slotCenter(0)) / divisions
+            for (i in shown.indices) {
+                val cx = slotCenter(0) + gap * (i + 1)
+                toolRects.add(RectF(cx - gap / 2f, 0f, cx + gap / 2f, h))
             }
             return
         }
 
-        if (!composing && (autofillLabel != null || screenshotLabel != null)) {
+        if (pill) {
             val pw = pillWidthDp * d
             val ph = pillHeightDp * d
             pillRect.set(w / 2f - pw / 2f, h / 2f - ph / 2f, w / 2f + pw / 2f, h / 2f + ph / 2f)
+            dismissRect.set(pillRect.right + 4f * d, 0f, pillRect.right + 44f * d, h)
             return
         }
 
@@ -298,19 +339,22 @@ class CandidateView @JvmOverloads constructor(
         if (pressedHit == Hit.MIC) canvas.drawCircle(micRect.centerX(), micRect.centerY(), micRect.width() / 2f, pressPaint)
         drawIconAt(canvas, iconMap[ToolbarAction.MIC], micRect.centerX(), micRect.centerY(), micBoxDp * d)
 
-        if (toolsOpen) {
+        if (showingTools) {
+            val shown = shownTools()
             for (i in toolRects.indices) {
                 val r = toolRects[i]
                 if (pressedHit == Hit.TOOL && pressedIndex == i) {
                     canvas.drawCircle(r.centerX(), h / 2f, 17f * d, pressPaint)
                 }
-                drawIconAt(canvas, iconMap[toolActions[i]], r.centerX(), h / 2f, toolBoxDp * d)
+                drawIconAt(canvas, iconMap[shown[i]], r.centerX(), h / 2f, toolBoxDp * d)
             }
             return
         }
 
         if (!composing && pillRect.width() > 0f) {
             drawPill(canvas, d)
+            if (pressedHit == Hit.DISMISS) canvas.drawCircle(dismissRect.centerX(), h / 2f, 17f * d, pressPaint)
+            drawIconAt(canvas, closeIcon, dismissRect.centerX(), h / 2f, 18f * d)
             return
         }
 
@@ -392,6 +436,8 @@ class CandidateView @JvmOverloads constructor(
                 if (hit.first != Hit.NONE && !TapGate.shared.accept(downTime)) hit = Hit.NONE to -1
                 // Depois de escolher uma palavra a barra muda sob o dedo: trava extra
                 if (hit.first == Hit.SUGGESTION && downTime - lastSuggestionMs < SUGGESTION_LOCK_MS) hit = Hit.NONE to -1
+                // Os ícones acabaram de surgir no lugar das sugestões: ignora o toque fantasma
+                if (hit.first == Hit.TOOL && downTime - toolsShownMs < SUGGESTION_LOCK_MS) hit = Hit.NONE to -1
                 pressedHit = hit.first
                 pressedIndex = hit.second
                 invalidate()
@@ -402,7 +448,7 @@ class CandidateView @JvmOverloads constructor(
                 // Arraste começa só com o movimento, sem precisar segurar
                 if (dragging == null && pressedHit == Hit.TOOL) {
                     val slop = ViewConfiguration.get(context).scaledTouchSlop * 2
-                    if (kotlin.math.hypot(x - downX, y - downY) > slop) dragging = toolActions.getOrNull(pressedIndex)
+                    if (kotlin.math.hypot(x - downX, y - downY) > slop) dragging = shownTools().getOrNull(pressedIndex)?.takeIf { toolsOpen && it != ToolbarAction.REDO }
                 }
                 dragging?.let { onToolDrag?.invoke(it, event.rawX, event.rawY, DragPhase.MOVE) }
                 return true
@@ -429,7 +475,8 @@ class CandidateView @JvmOverloads constructor(
                         lastSuggestionMs = SystemClock.uptimeMillis()
                         onSuggestionClickListener?.invoke(it)
                     }
-                    Hit.TOOL -> toolActions.getOrNull(index)?.let { onToolbarActionClickListener?.invoke(it) }
+                    Hit.DISMISS -> onPillDismiss?.invoke()
+                    Hit.TOOL -> shownTools().getOrNull(index)?.let { onToolbarActionClickListener?.invoke(it) }
                     Hit.NONE -> {}
                 }
                 return true
@@ -455,10 +502,8 @@ class CandidateView @JvmOverloads constructor(
     private fun hitTest(x: Float, y: Float): Pair<Hit, Int> {
         if (gridRect.contains(x, y)) return Hit.GRID to -1
         if (x >= micRect.left - 6f * density) return Hit.MIC to -1
-        if (toolsOpen) {
-            for (i in toolRects.indices) if (toolRects[i].contains(x, y)) return Hit.TOOL to i
-            return Hit.NONE to -1
-        }
+        for (i in toolRects.indices) if (toolRects[i].contains(x, y)) return Hit.TOOL to i
+        if (dismissRect.contains(x, y)) return Hit.DISMISS to -1
         if (pillRect.width() > 0f && pillRect.contains(x, y)) return Hit.PILL to -1
         for (i in suggestionRects.indices) if (suggestionRects[i].contains(x, y)) return Hit.SUGGESTION to i
         return Hit.NONE to -1

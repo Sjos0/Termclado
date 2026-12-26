@@ -55,13 +55,11 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     private lateinit var emojiPanel: EmojiPanelView
     private var panelMode: PanelMode = PanelMode.KEYBOARD
 
-    private enum class PanelMode { KEYBOARD, MORE, EMOJI }
+    private enum class PanelMode { KEYBOARD, MORE, EMOJI, CURSOR }
 
-    /** Pilha simples de desfazer (últimas operações de texto). */
-    private data class UndoEntry(val kind: Kind, val text: String, val beforeLen: Int = 0) {
-        enum class Kind { INSERT, DELETE, REPLACE }
-    }
-    private val undoStack = ArrayDeque<UndoEntry>(16)
+    private val history = EditHistory()
+    private lateinit var cursorPanel: CursorPanelView
+
     private var amplitudeView: TextView? = null
     private var statusLabel: TextView? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -120,6 +118,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             onGridClick = { toggleMorePanel() }
             onToolDrag = { a, x, y, phase -> handleToolDrag(a, x, y, phase, fromBar = true) }
             onScreenshotClick = { insertScreenshot() }
+            onPillDismiss = { dismissPill() }
             onAutofillClick = { fillWithAutofill() }
             onToolbarActionClickListener = { action -> runTool(action) }
         }
@@ -139,11 +138,16 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             visibility = android.view.View.GONE
             onEmoji = { emoji ->
                 commitComposingText()
-                pushUndoInsert(emoji)
+                remember("emoji")
                 currentInputConnection?.commitText(emoji, 1)
             }
             onBack = { showKeyboardPanel() }
             onDelete = { onBackspace() }
+        }
+
+        cursorPanel = CursorPanelView(this).apply {
+            visibility = android.view.View.GONE
+            onKey = { onCursorKey(it) }
         }
 
         contentFrame = FrameLayout(this).apply {
@@ -171,6 +175,8 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         contentFrame.addView(keyboardView)
         contentFrame.addView(toolsPanel)
         contentFrame.addView(emojiPanel)
+        cursorPanel.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, kbH)
+        contentFrame.addView(cursorPanel)
 
         root.addView(candidateView)
         root.addView(contentFrame)
@@ -194,6 +200,8 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         selStart = -1
         selEnd = -1
         lastDirectChar = null
+        if (!restarting) history.clear()
+        refreshRedo()
         clearAutofill()
         lastAutoCorrection = null
         // Campo novo: a barra mostra as previsões iniciais, sem resto da palavra anterior
@@ -299,6 +307,9 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             return
         }
 
+        // uma palavra é um passo: começa na primeira letra; espaço e pontuação vão junto
+        remember("digitar", composingWord.isEmpty() && Character.isLetter(code))
+
         if (code == KeyboardView.CODE_SPACE) {
             handleSpace()
             return
@@ -337,7 +348,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     private fun charBeforeCursor(): Char? = when {
         isDirectInput() -> lastDirectChar
         composingWord.isNotEmpty() -> composingWord.last()
-        selStart >= 0 && selEnd > selStart -> null
+        selStart >= 0 && selEnd >= 0 && selEnd != selStart -> null
         else -> currentInputConnection?.getTextBeforeCursor(1, 0)?.lastOrNull()
     }
 
@@ -351,6 +362,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         val ic = currentInputConnection ?: return
         val next = charBeforeCursor()?.let { AccentCycle.next(it) } ?: return
         lastAutoCorrection = null
+        remember("acento", false)
         if (isDirectInput()) {
             sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
             ic.commitText(next.toString(), 1)
@@ -413,6 +425,8 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             return
         }
 
+        remember("apagar", false)
+
         // REQUISITO: "Backspace logo após uma correção desfaz essa correção."
         if (lastAutoCorrection != null) {
             val record = lastAutoCorrection!!
@@ -431,9 +445,10 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         }
 
         // Seleção ativa: o backspace apaga o intervalo inteiro e deixa o cursor no início dele
-        if (selStart >= 0 && selEnd > selStart) {
+        if (selStart >= 0 && selEnd >= 0 && selEnd != selStart) {
             composingWord.setLength(0)
             ic.commitText("", 1)
+            selStart = minOf(selStart, selEnd)
             selEnd = selStart
             updateCandidates()
             return
@@ -502,6 +517,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     private fun commitSuggestion(chosen: String) {
         val ic = currentInputConnection ?: return
         lastAutoCorrection = null
+        remember("sugestao", composingWord.isEmpty())
         ic.commitText("$chosen ", 1)
         learnChosen(chosen)
         recordBigram(previousWord, chosen)
@@ -518,7 +534,8 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     private fun refreshScreenshot() {
         if (!::candidateView.isInitialized) return
         Thread {
-            val shot = ScreenshotSource.latestRecent(this)
+            val shot = ScreenshotSource.latestRecent(this, 24 * 60 * 60L)
+                ?.takeIf { it.uri.toString() != prefs.dismissedShot }
             val thumb = shot?.let { ScreenshotSource.thumbnail(this, it) }
             mainHandler.post {
                 currentShot = shot
@@ -530,6 +547,10 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     /** Envia a captura para o app em foco, se ele aceitar imagens; senão avisa. */
     private fun insertScreenshot() {
         val shot = currentShot ?: return
+        // usada: não volta a aparecer
+        prefs.dismissedShot = shot.uri.toString()
+        currentShot = null
+        candidateView.setScreenshot(null, null)
         val ic = currentInputConnection ?: return
         val info = currentInputEditorInfo ?: return
         // Declara os tipos de imagem no EditorInfo deste campo (sem isso o app não recebe imagens)
@@ -626,10 +647,8 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             val list = if (emojis.isEmpty()) text.take(3) else text.take(2) + emojis
             candidateView.setSuggestions(list, composing = true)
         } else {
-            // Previsão da próxima palavra: as mais usadas pelo usuário primeiro (#45), completadas pelo motor
-            val personal = personalBigrams.topNext(previousWord, 3)
-            val native = NativeEngine.getSuggestions(previousWord, "")
-            candidateView.setSuggestions((personal + native).distinct().take(3), composing = false)
+            // Sem palavra em escrita a barra mostra as ferramentas fixadas
+            candidateView.setSuggestions(emptyList(), composing = false)
         }
     }
 
@@ -770,6 +789,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             when (result) {
                 is GroqSpeechClient.Result.Success -> {
                     commitComposingText()
+                    remember("voz")
                     currentInputConnection?.commitText(result.text, 1)
                     Toast.makeText(this@LatinIMEKeyboardService, "Texto inserido", Toast.LENGTH_SHORT).show()
                 }
@@ -799,6 +819,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         keyboardView.visibility = View.INVISIBLE
         toolsPanel.visibility = View.GONE
         emojiPanel.visibility = View.GONE
+        cursorPanel.visibility = View.GONE
 
         val overlay = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#1B2327"))
@@ -893,7 +914,12 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             }
         }
         if (::keyboardView.isInitialized) {
+            cursorPanel.visibility = View.GONE
             when (panelMode) {
+                PanelMode.CURSOR -> {
+                    cursorPanel.visibility = View.VISIBLE
+                    keyboardView.visibility = View.GONE
+                }
                 PanelMode.MORE -> {
                     toolsPanel.visibility = View.VISIBLE
                     keyboardView.visibility = View.GONE
@@ -919,13 +945,14 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     private fun runTool(action: CandidateView.ToolbarAction) {
         when (action) {
             CandidateView.ToolbarAction.MENU -> toggleMorePanel()
-            CandidateView.ToolbarAction.CURSOR -> sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT)
+            CandidateView.ToolbarAction.CURSOR -> showCursorPanel()
             CandidateView.ToolbarAction.CLIPBOARD -> pasteClipboard()
             // Tradução ainda não existe: avisa em vez de abrir o app por engano
             CandidateView.ToolbarAction.TRANSLATE -> Toast.makeText(this, "Tradução ainda não disponível", Toast.LENGTH_SHORT).show()
             CandidateView.ToolbarAction.SETTINGS -> openMainActivity()
             CandidateView.ToolbarAction.MIC -> onMicTapped()
             CandidateView.ToolbarAction.UNDO -> performUndo()
+            CandidateView.ToolbarAction.REDO -> performUndo(redo = true)
             CandidateView.ToolbarAction.THEME -> cycleTheme()
             CandidateView.ToolbarAction.SHARE -> shareCurrentText()
         }
@@ -968,7 +995,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     }
 
     private fun toggleMorePanel() {
-        if (panelMode == PanelMode.MORE || panelMode == PanelMode.EMOJI) {
+        if (panelMode != PanelMode.KEYBOARD) {
             showKeyboardPanel()
         } else {
             showMorePanel()
@@ -982,9 +1009,13 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         emojiPanel.visibility = android.view.View.GONE
         candidateView.menuOpen = false
         candidateView.setToolsOpen(false)
+        candidateView.bare = false
+        cursorPanel.visibility = View.GONE
     }
 
     private fun showMorePanel() {
+        cursorPanel.visibility = View.GONE
+        candidateView.bare = false
         panelMode = PanelMode.MORE
         keyboardView.visibility = android.view.View.GONE
         toolsPanel.visibility = android.view.View.VISIBLE
@@ -995,6 +1026,8 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     }
 
     private fun showEmojiPanel() {
+        cursorPanel.visibility = View.GONE
+        candidateView.bare = false
         panelMode = PanelMode.EMOJI
         emojiPanel.arm()
         candidateView.setToolsOpen(false)
@@ -1010,6 +1043,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         if (::candidateView.isInitialized) candidateView.applyPalette(palette)
         if (::toolsPanel.isInitialized) toolsPanel.applyPalette(palette)
         if (::emojiPanel.isInitialized) emojiPanel.applyPalette(palette)
+        if (::cursorPanel.isInitialized) cursorPanel.applyPalette(palette)
         if (::contentFrame.isInitialized) {
             // fundo do root já no candidate; contentFrame transparente
         }
@@ -1030,7 +1064,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
                 val pasteText = clip.getItemAt(0).text?.toString()
                 if (!pasteText.isNullOrEmpty()) {
                     commitComposingText()
-                    pushUndoInsert(pasteText)
+                    remember("colar")
                     currentInputConnection?.commitText(pasteText, 1)
                 }
             }
@@ -1073,62 +1107,148 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         }
     }
 
-    private fun pushUndoInsert(text: String) {
-        if (text.isEmpty()) return
-        if (undoStack.size >= 16) undoStack.removeFirst()
-        undoStack.addLast(UndoEntry(UndoEntry.Kind.INSERT, text))
+    private fun snapshot(): Snapshot? {
+        if (isDirectInput()) return null
+        val e = currentInputConnection?.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0) ?: return null
+        val t = e.text?.toString() ?: return null
+        // campo parcial ou enorme: sem histórico, para não corromper o texto
+        if (e.startOffset != 0 || t.length > 100_000) return null
+        return Snapshot(t, e.selectionStart.coerceIn(0, t.length), e.selectionEnd.coerceIn(0, t.length))
     }
 
-    private fun pushUndoDelete(text: String) {
-        if (text.isEmpty()) return
-        if (undoStack.size >= 16) undoStack.removeFirst()
-        undoStack.addLast(UndoEntry(UndoEntry.Kind.DELETE, text))
+    private fun remember(group: String, newStep: Boolean = true) {
+        history.record(group, newStep) { snapshot() }
+        refreshRedo()
     }
 
-    private fun pushUndoReplace(original: String, corrected: String) {
-        if (undoStack.size >= 16) undoStack.removeFirst()
-        undoStack.addLast(UndoEntry(UndoEntry.Kind.REPLACE, original, corrected.length))
+    private fun refreshRedo() {
+        if (!::candidateView.isInitialized) return
+        candidateView.redoVisible = history.canRedo
+        if (::toolsPanel.isInitialized) toolsPanel.invalidate()
     }
 
-    private fun performUndo() {
+    private fun performUndo(redo: Boolean = false) {
         val ic = currentInputConnection ?: return
-        val entry = undoStack.removeLastOrNull()
-        if (entry == null) {
-            // Fallback: desfaz auto-correção registrada
-            val last = lastAutoCorrection
-            if (last != null) {
-                val before = ic.getTextBeforeCursor(last.corrected.length, 0)?.toString().orEmpty()
-                if (before.endsWith(last.corrected)) {
-                    ic.deleteSurroundingText(last.corrected.length, 0)
-                    ic.commitText(last.original, 1)
-                    lastAutoCorrection = null
-                    showKeyboardPanel()
-                    return
-                }
-            }
-            android.widget.Toast.makeText(this, "Nada para desfazer", android.widget.Toast.LENGTH_SHORT).show()
+        if (isDirectInput()) {
+            Toast.makeText(this, "Desfazer não funciona no terminal", Toast.LENGTH_SHORT).show()
             return
         }
-        when (entry.kind) {
-            UndoEntry.Kind.INSERT -> {
-                val before = ic.getTextBeforeCursor(entry.text.length, 0)?.toString().orEmpty()
-                if (before.endsWith(entry.text)) {
-                    ic.deleteSurroundingText(entry.text.length, 0)
-                }
+        ic.finishComposingText()
+        composingWord.setLength(0)
+        lastAutoCorrection = null
+        val current = snapshot()
+        val target = current?.let { if (redo) history.redo(it) else history.undo(it) }
+        if (current == null || target == null) {
+            Toast.makeText(this, if (redo) "Nada para refazer" else "Nada para desfazer", Toast.LENGTH_SHORT).show()
+        } else {
+            val c = EditHistory.change(current.text, target.text)
+            ic.beginBatchEdit()
+            ic.setSelection(c.start, c.end)
+            ic.commitText(c.replacement, 1)
+            ic.setSelection(target.selStart, target.selEnd)
+            ic.endBatchEdit()
+        }
+        refreshRedo()
+        updateCandidates()
+    }
+
+    private fun onCursorKey(key: CursorPanelView.Key) {
+        val ic = currentInputConnection ?: return
+        commitComposingText()
+        history.breakGroup()
+        when (key) {
+            CursorPanelView.Key.UP -> moveCursor(KeyEvent.KEYCODE_DPAD_UP)
+            CursorPanelView.Key.DOWN -> moveCursor(KeyEvent.KEYCODE_DPAD_DOWN)
+            CursorPanelView.Key.LEFT -> moveCursor(KeyEvent.KEYCODE_DPAD_LEFT)
+            CursorPanelView.Key.RIGHT -> moveCursor(KeyEvent.KEYCODE_DPAD_RIGHT)
+            CursorPanelView.Key.START -> jump(toEnd = false)
+            CursorPanelView.Key.END -> jump(toEnd = true)
+            CursorPanelView.Key.SELECT -> {
+                // desligar recolhe a seleção onde o cursor está
+                if (cursorPanel.selecting && selEnd >= 0) ic.setSelection(selEnd, selEnd)
+                cursorPanel.selecting = !cursorPanel.selecting
             }
-            UndoEntry.Kind.DELETE -> {
-                ic.commitText(entry.text, 1)
+            CursorPanelView.Key.SELECT_ALL -> {
+                ic.performContextMenuAction(android.R.id.selectAll)
+                cursorPanel.selecting = true
             }
-            UndoEntry.Kind.REPLACE -> {
-                // text = original; beforeLen = length of corrected that was inserted
-                val before = ic.getTextBeforeCursor(entry.beforeLen, 0)?.toString().orEmpty()
-                if (before.length == entry.beforeLen) {
-                    ic.deleteSurroundingText(entry.beforeLen, 0)
-                    ic.commitText(entry.text, 1)
-                }
+            CursorPanelView.Key.COPY -> {
+                ic.performContextMenuAction(android.R.id.copy)
+                cursorPanel.selecting = false
+            }
+            CursorPanelView.Key.CUT -> {
+                remember("recortar")
+                ic.performContextMenuAction(android.R.id.cut)
+                cursorPanel.selecting = false
+            }
+            CursorPanelView.Key.PASTE -> {
+                pasteClipboard()
+                cursorPanel.selecting = false
+            }
+            CursorPanelView.Key.DELETE -> {
+                onBackspace()
+                cursorPanel.selecting = false
             }
         }
+    }
+
+    private fun moveCursor(code: Int) {
+        val ic = currentInputConnection ?: return
+        val selecting = cursorPanel.selecting
+        // na borda do texto a seta levaria o foco para fora do campo
+        if (!selecting && !isDirectInput()) {
+            val s = snapshot()
+            if (s != null && s.selStart == s.selEnd) {
+                if (code == KeyEvent.KEYCODE_DPAD_LEFT && s.selEnd == 0) return
+                if (code == KeyEvent.KEYCODE_DPAD_RIGHT && s.selEnd == s.text.length) return
+            }
+        }
+        if (!selecting) {
+            sendDownUpKeyEvents(code)
+            return
+        }
+        val now = android.os.SystemClock.uptimeMillis()
+        fun send(action: Int, key: Int) {
+            ic.sendKeyEvent(KeyEvent(now, now, action, key, 0, KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON))
+        }
+        send(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT)
+        send(KeyEvent.ACTION_DOWN, code)
+        send(KeyEvent.ACTION_UP, code)
+        send(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SHIFT_LEFT)
+    }
+
+    private fun jump(toEnd: Boolean) {
+        val ic = currentInputConnection ?: return
+        val s = snapshot()
+        if (s == null) {
+            sendDownUpKeyEvents(if (toEnd) KeyEvent.KEYCODE_MOVE_END else KeyEvent.KEYCODE_MOVE_HOME)
+            return
+        }
+        val target = if (toEnd) s.text.length else 0
+        ic.setSelection(if (cursorPanel.selecting) s.selStart else target, target)
+    }
+
+    private fun showCursorPanel() {
+        commitComposingText()
         showKeyboardPanel()
+        panelMode = PanelMode.CURSOR
+        keyboardView.visibility = View.GONE
+        cursorPanel.visibility = View.VISIBLE
+        cursorPanel.terminal = isDirectInput()
+        cursorPanel.selecting = false
+        cursorPanel.arm()
+        candidateView.menuOpen = true
+        candidateView.bare = true
+    }
+
+    private fun dismissPill() {
+        if (pendingAutofill != null) {
+            clearAutofill()
+        } else {
+            currentShot?.let { prefs.dismissedShot = it.uri.toString() }
+            currentShot = null
+            candidateView.setScreenshot(null, null)
+        }
     }
 
     override fun onDestroy() {

@@ -38,6 +38,11 @@ class KeyboardPreferences(context: Context) {
         get() = prefs.getInt("theme_id", 0).coerceIn(0, KeyboardTheme.palettes.lastIndex)
         set(value) = prefs.edit().putInt("theme_id", value.coerceIn(0, KeyboardTheme.palettes.lastIndex)).apply()
 
+    /** Captura já usada ou dispensada na pílula. */
+    var dismissedShot: String
+        get() = prefs.getString("dismissed_shot", "") ?: ""
+        set(value) = prefs.edit().putString("dismissed_shot", value).apply()
+
     /**
      * Ordem da toolbar como nomes de CandidateView.ToolbarAction separados por vírgula.
      * Ex.: "MENU,CURSOR,CLIPBOARD,TRANSLATE,SETTINGS,MIC"
