@@ -27,7 +27,14 @@ class ToolsPanelView(context: Context, private val bar: CandidateView) : View(co
     private var downY = 0f
     private var openedAt = 0L
 
-    private val items get() = CandidateView.TOOL_ACTIONS.filter { it !in bar.getToolbarOrder() }
+    private val items: List<ToolbarAction>
+        get() {
+            val pinned = bar.getToolbarOrder()
+            val free = CandidateView.TOOL_ACTIONS.filter { it !in pinned }.toMutableList()
+            val i = free.indexOf(ToolbarAction.UNDO)
+            if (bar.redoVisible && i >= 0) free.add(i + 1, ToolbarAction.REDO)
+            return free
+        }
 
     /** Trava curta ao abrir, contra o toque fantasma logo depois da grade. */
     fun arm() {
@@ -46,6 +53,7 @@ class ToolsPanelView(context: Context, private val bar: CandidateView) : View(co
         ToolbarAction.TRANSLATE -> "Traduzir"
         ToolbarAction.SETTINGS -> "Ajustes"
         ToolbarAction.UNDO -> "Desfazer"
+        ToolbarAction.REDO -> "Refazer"
         ToolbarAction.THEME -> "Tema"
         ToolbarAction.SHARE -> "Enviar"
         else -> ""
@@ -95,7 +103,7 @@ class ToolsPanelView(context: Context, private val bar: CandidateView) : View(co
             MotionEvent.ACTION_MOVE -> {
                 val a = pressed ?: return true
                 val slop = ViewConfiguration.get(context).scaledTouchSlop * 2
-                if (!dragging && kotlin.math.hypot(event.x - downX, event.y - downY) > slop) dragging = true
+                if (!dragging && a != ToolbarAction.REDO && kotlin.math.hypot(event.x - downX, event.y - downY) > slop) dragging = true
                 if (dragging) onToolDrag?.invoke(a, event.rawX, event.rawY, DragPhase.MOVE)
             }
             MotionEvent.ACTION_UP -> {
