@@ -15,6 +15,7 @@ import android.text.TextUtils
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
 import com.example.R
@@ -40,13 +41,14 @@ class CandidateView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : View(context, attrs, defStyleAttr) {
 
-    enum class ToolbarAction { MENU, CURSOR, CLIPBOARD, TRANSLATE, SETTINGS, MIC }
+    enum class ToolbarAction { MENU, CURSOR, CLIPBOARD, TRANSLATE, SETTINGS, MIC, UNDO, THEME, SHARE }
 
     var onSuggestionClickListener: ((String) -> Unit)? = null
     var onToolbarActionClickListener: ((ToolbarAction) -> Unit)? = null
     var onToolbarOrderChanged: ((List<ToolbarAction>) -> Unit)? = null
-    /** Toque longo na grade: abre o menu (tema, emoji, compartilhar, desfazer). */
-    var onGridLongPress: (() -> Unit)? = null
+    /** Toque na grade: abre ou fecha o painel de ferramentas. */
+    var onGridClick: (() -> Unit)? = null
+    var onToolDrag: ((ToolbarAction, Float, Float, DragPhase) -> Unit)? = null
     /** Toque na pílula de captura de tela. */
     var onScreenshotClick: (() -> Unit)? = null
 
@@ -60,13 +62,6 @@ class CandidateView @JvmOverloads constructor(
     /** Linha de ferramentas aberta (cursor, área de transferência, tradução, ajustes). */
     var toolsOpen: Boolean = false
         private set
-
-    /** Compatibilidade: a reordenação das ferramentas é feita por toque longo + arraste. */
-    var customizeMode: Boolean = false
-        set(value) {
-            field = value
-            invalidate()
-        }
 
     private var suggestions: List<String> = emptyList()
     private var composing = false
@@ -82,9 +77,7 @@ class CandidateView @JvmOverloads constructor(
         invalidate()
     }
 
-    private var toolActions: MutableList<ToolbarAction> = mutableListOf(
-        ToolbarAction.CURSOR, ToolbarAction.CLIPBOARD, ToolbarAction.TRANSLATE, ToolbarAction.SETTINGS
-    )
+    private var toolActions: List<ToolbarAction> = parseOrder(KeyboardPreferences.DEFAULT_TOOLBAR_ORDER)
 
     // ---- Geometria (dp, medida na referência do Gboard a 2 px/dp) ----
     private val barHeightDp = 43f
@@ -107,9 +100,10 @@ class CandidateView @JvmOverloads constructor(
     private var pressedHit = Hit.NONE
     private var pressedIndex = -1
     private var downTime = 0L
+    private var downX = 0f
+    private var downY = 0f
+    private var dragging: ToolbarAction? = null
     private var lastSuggestionMs = -SUGGESTION_LOCK_MS
-    private var longPressDone = false
-    private var dragFromIndex = -1
 
     private val gridRect = RectF()
     private val micRect = RectF()
@@ -158,6 +152,9 @@ class CandidateView @JvmOverloads constructor(
         iconMap[ToolbarAction.TRANSLATE] = loadTinted(R.drawable.ic_kb_translate)
         iconMap[ToolbarAction.SETTINGS] = loadTinted(R.drawable.ic_kb_settings)
         iconMap[ToolbarAction.MIC] = loadTinted(R.drawable.ic_kb_mic)
+        iconMap[ToolbarAction.UNDO] = loadTinted(R.drawable.ic_kb_undo)
+        iconMap[ToolbarAction.THEME] = loadTinted(R.drawable.ic_kb_palette)
+        iconMap[ToolbarAction.SHARE] = loadTinted(R.drawable.ic_kb_share)
     }
 
     private fun loadTinted(resId: Int): Drawable? {
@@ -170,13 +167,19 @@ class CandidateView @JvmOverloads constructor(
     // ---- API pública usada pelo serviço ----
 
     fun setToolbarOrder(order: List<ToolbarAction>) {
-        val tools = order.filter { it in TOOL_ACTIONS }.distinct()
-        toolActions = (tools + TOOL_ACTIONS.filter { it !in tools }).toMutableList()
+        toolActions = order.filter { it in TOOL_ACTIONS }.distinct().take(ToolbarLayout.MAX)
         calculateLayout()
         invalidate()
     }
 
-    fun getToolbarOrder(): List<ToolbarAction> = toolActions.toList()
+    fun getToolbarOrder(): List<ToolbarAction> = toolActions
+
+    /** Ícone de uma ferramenta, usado também pelo painel e pelo arraste. */
+    fun iconFor(action: ToolbarAction): Drawable? = iconMap[action]
+
+    /** Posição da barra (0..3) mais próxima de [x], em coordenadas desta view. */
+    fun slotAt(x: Float): Int =
+        (0 until ToolbarLayout.MAX).minByOrNull { kotlin.math.abs(slotCenter(it + 1) - x) } ?: 0
 
     fun applyPalette(p: KeyboardTheme.Palette) {
         bgColor = p.candidateBg
@@ -378,11 +381,12 @@ class CandidateView @JvmOverloads constructor(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val x = event.x
         val y = event.y
-        when (event.action) {
+        when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downTime = SystemClock.uptimeMillis()
-                longPressDone = false
-                dragFromIndex = -1
+                downX = x
+                downY = y
+                dragging = null
                 var hit = hitTest(x, y)
                 // Anti toque duplo: mesma janela global das teclas
                 if (hit.first != Hit.NONE && !TapGate.shared.accept(downTime)) hit = Hit.NONE to -1
@@ -390,60 +394,49 @@ class CandidateView @JvmOverloads constructor(
                 if (hit.first == Hit.SUGGESTION && downTime - lastSuggestionMs < SUGGESTION_LOCK_MS) hit = Hit.NONE to -1
                 pressedHit = hit.first
                 pressedIndex = hit.second
-                if (pressedHit == Hit.TOOL) dragFromIndex = pressedIndex
                 invalidate()
                 return true
             }
 
             MotionEvent.ACTION_MOVE -> {
-                val elapsed = SystemClock.uptimeMillis() - downTime
-                if (pressedHit == Hit.GRID && !longPressDone && elapsed >= LONG_PRESS_MS) {
-                    longPressDone = true
-                    performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                    onGridLongPress?.invoke()
-                    pressedHit = Hit.NONE
-                    invalidate()
-                    return true
+                // Arraste começa só com o movimento, sem precisar segurar
+                if (dragging == null && pressedHit == Hit.TOOL) {
+                    val slop = ViewConfiguration.get(context).scaledTouchSlop * 2
+                    if (kotlin.math.hypot(x - downX, y - downY) > slop) dragging = toolActions.getOrNull(pressedIndex)
                 }
-                if (pressedHit == Hit.TOOL && dragFromIndex >= 0 && elapsed >= LONG_PRESS_MS) {
-                    // Arraste de ferramentas: troca de lugar com a ferramenta sob o dedo
-                    val over = hitTest(x, y)
-                    if (over.first == Hit.TOOL && over.second != dragFromIndex) {
-                        val item = toolActions.removeAt(dragFromIndex)
-                        toolActions.add(over.second, item)
-                        dragFromIndex = over.second
-                        pressedIndex = over.second
-                        calculateLayout()
-                        onToolbarOrderChanged?.invoke(toolActions.toList())
-                        invalidate()
-                    }
-                }
+                dragging?.let { onToolDrag?.invoke(it, event.rawX, event.rawY, DragPhase.MOVE) }
                 return true
             }
 
             MotionEvent.ACTION_UP -> {
+                val drag = dragging
+                if (drag != null) {
+                    clearPress()
+                    onToolDrag?.invoke(drag, event.rawX, event.rawY, DragPhase.DROP)
+                    return true
+                }
                 val hit = hitTest(x, y)
-                val fired = !longPressDone && hit.first == pressedHit && hit.second == pressedIndex
-                when (pressedHit) {
-                    Hit.GRID -> if (fired) setToolsOpen(!toolsOpen)
-                    Hit.MIC -> if (fired) onToolbarActionClickListener?.invoke(ToolbarAction.MIC)
-                    Hit.PILL -> if (fired) {
-                        if (autofillLabel != null) onAutofillClick?.invoke() else onScreenshotClick?.invoke()
-                    }
-                    Hit.SUGGESTION -> if (fired) suggestions.getOrNull(pressedIndex)?.let {
+                val fired = hit.first == pressedHit && hit.second == pressedIndex
+                val index = pressedIndex
+                val pressed = pressedHit
+                clearPress()
+                if (!fired) return true
+                when (pressed) {
+                    Hit.GRID -> onGridClick?.invoke()
+                    Hit.MIC -> onToolbarActionClickListener?.invoke(ToolbarAction.MIC)
+                    Hit.PILL -> if (autofillLabel != null) onAutofillClick?.invoke() else onScreenshotClick?.invoke()
+                    Hit.SUGGESTION -> suggestions.getOrNull(index)?.let {
                         lastSuggestionMs = SystemClock.uptimeMillis()
                         onSuggestionClickListener?.invoke(it)
                     }
-                    Hit.TOOL -> if (fired && dragFromIndex >= 0 && elapsed() < LONG_PRESS_MS) {
-                        onToolbarActionClickListener?.invoke(toolActions[pressedIndex])
-                    }
+                    Hit.TOOL -> toolActions.getOrNull(index)?.let { onToolbarActionClickListener?.invoke(it) }
                     Hit.NONE -> {}
                 }
-                clearPress()
                 return true
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                dragging?.let { onToolDrag?.invoke(it, event.rawX, event.rawY, DragPhase.CANCEL) }
                 clearPress()
                 return true
             }
@@ -451,13 +444,10 @@ class CandidateView @JvmOverloads constructor(
         return super.onTouchEvent(event)
     }
 
-    private fun elapsed() = SystemClock.uptimeMillis() - downTime
-
     private fun clearPress() {
         pressedHit = Hit.NONE
         pressedIndex = -1
-        dragFromIndex = -1
-        longPressDone = false
+        dragging = null
         invalidate()
     }
 
@@ -475,10 +465,10 @@ class CandidateView @JvmOverloads constructor(
     }
 
     companion object {
-        private const val LONG_PRESS_MS = 450L
         private const val SUGGESTION_LOCK_MS = 350L
-        private val TOOL_ACTIONS = listOf(
-            ToolbarAction.CURSOR, ToolbarAction.CLIPBOARD, ToolbarAction.TRANSLATE, ToolbarAction.SETTINGS
+        val TOOL_ACTIONS = listOf(
+            ToolbarAction.CURSOR, ToolbarAction.CLIPBOARD, ToolbarAction.TRANSLATE, ToolbarAction.SETTINGS,
+            ToolbarAction.UNDO, ToolbarAction.THEME, ToolbarAction.SHARE
         )
 
         fun parseOrder(raw: String): List<ToolbarAction> {
@@ -486,7 +476,7 @@ class CandidateView @JvmOverloads constructor(
                 .mapNotNull { name -> runCatching { ToolbarAction.valueOf(name.trim()) }.getOrNull() }
                 .filter { it in TOOL_ACTIONS }
                 .distinct()
-            return parsed + TOOL_ACTIONS.filter { it !in parsed }
+            return parsed.take(ToolbarLayout.MAX)
         }
 
         fun serializeOrder(order: List<ToolbarAction>): String =

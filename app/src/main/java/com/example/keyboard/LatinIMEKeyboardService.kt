@@ -50,7 +50,8 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     private val voiceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var recordingOverlay: FrameLayout? = null
     private lateinit var contentFrame: FrameLayout
-    private lateinit var morePanel: MorePanelView
+    private lateinit var toolsPanel: ToolsPanelView
+    private lateinit var dragGhost: android.widget.ImageView
     private lateinit var emojiPanel: EmojiPanelView
     private var panelMode: PanelMode = PanelMode.KEYBOARD
 
@@ -116,23 +117,11 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             onToolbarOrderChanged = { order ->
                 prefs.toolbarOrder = CandidateView.serializeOrder(order)
             }
-            onGridLongPress = { toggleMorePanel() }
+            onGridClick = { toggleMorePanel() }
+            onToolDrag = { a, x, y, phase -> handleToolDrag(a, x, y, phase, fromBar = true) }
             onScreenshotClick = { insertScreenshot() }
             onAutofillClick = { fillWithAutofill() }
-            onToolbarActionClickListener = { action ->
-                when (action) {
-                    CandidateView.ToolbarAction.MENU -> toggleMorePanel()
-                    CandidateView.ToolbarAction.CURSOR -> {
-                        currentInputConnection?.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_LEFT))
-                        currentInputConnection?.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_DPAD_LEFT))
-                    }
-                    CandidateView.ToolbarAction.CLIPBOARD -> pasteClipboard()
-                    // Tradução ainda não existe: avisa em vez de abrir o app por engano
-                    CandidateView.ToolbarAction.TRANSLATE -> Toast.makeText(this@LatinIMEKeyboardService, "Tradução ainda não disponível", Toast.LENGTH_SHORT).show()
-                    CandidateView.ToolbarAction.SETTINGS -> openMainActivity()
-                    CandidateView.ToolbarAction.MIC -> onMicTapped()
-                }
-            }
+            onToolbarActionClickListener = { action -> runTool(action) }
         }
 
         keyboardView = KeyboardView(this).apply {
@@ -140,16 +129,10 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             vibrateEnabled = prefs.vibrateOnPress
         }
 
-        morePanel = MorePanelView(this).apply {
+        toolsPanel = ToolsPanelView(this, candidateView).apply {
             visibility = android.view.View.GONE
-            onAction = { act ->
-                when (act) {
-                    MorePanelView.Action.THEME -> cycleTheme()
-                    MorePanelView.Action.EMOJI -> showEmojiPanel()
-                    MorePanelView.Action.SHARE -> shareCurrentText()
-                    MorePanelView.Action.UNDO -> performUndo()
-                }
-            }
+            onTool = { runTool(it) }
+            onToolDrag = { a, x, y, phase -> handleToolDrag(a, x, y, phase, fromBar = false) }
         }
 
         emojiPanel = EmojiPanelView(this).apply {
@@ -177,7 +160,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             FrameLayout.LayoutParams.MATCH_PARENT,
             kbH
         )
-        morePanel.layoutParams = FrameLayout.LayoutParams(
+        toolsPanel.layoutParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             kbH
         )
@@ -186,14 +169,21 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             kbH
         )
         contentFrame.addView(keyboardView)
-        contentFrame.addView(morePanel)
+        contentFrame.addView(toolsPanel)
         contentFrame.addView(emojiPanel)
 
         root.addView(candidateView)
         root.addView(contentFrame)
 
+        // Camada por cima de tudo, só para o ícone que acompanha o dedo no arraste
+        dragGhost = android.widget.ImageView(this).apply { visibility = View.GONE }
+        val screen = FrameLayout(this)
+        screen.addView(root)
+        val ghostSize = (40 * density).toInt()
+        screen.addView(dragGhost, FrameLayout.LayoutParams(ghostSize, ghostSize))
+
         applyCurrentTheme()
-        return root
+        return screen
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
@@ -807,7 +797,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         }
         // INVISIBLE mantém o espaço de layout; overlay cobre por cima
         keyboardView.visibility = View.INVISIBLE
-        morePanel.visibility = View.GONE
+        toolsPanel.visibility = View.GONE
         emojiPanel.visibility = View.GONE
 
         val overlay = FrameLayout(this).apply {
@@ -905,18 +895,18 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         if (::keyboardView.isInitialized) {
             when (panelMode) {
                 PanelMode.MORE -> {
-                    morePanel.visibility = View.VISIBLE
+                    toolsPanel.visibility = View.VISIBLE
                     keyboardView.visibility = View.GONE
                     emojiPanel.visibility = View.GONE
                 }
                 PanelMode.EMOJI -> {
                     emojiPanel.visibility = View.VISIBLE
                     keyboardView.visibility = View.GONE
-                    morePanel.visibility = View.GONE
+                    toolsPanel.visibility = View.GONE
                 }
                 else -> {
                     keyboardView.visibility = View.VISIBLE
-                    morePanel.visibility = View.GONE
+                    toolsPanel.visibility = View.GONE
                     emojiPanel.visibility = View.GONE
                     panelMode = PanelMode.KEYBOARD
                 }
@@ -925,6 +915,57 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         }
     }
 
+
+    private fun runTool(action: CandidateView.ToolbarAction) {
+        when (action) {
+            CandidateView.ToolbarAction.MENU -> toggleMorePanel()
+            CandidateView.ToolbarAction.CURSOR -> sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT)
+            CandidateView.ToolbarAction.CLIPBOARD -> pasteClipboard()
+            // Tradução ainda não existe: avisa em vez de abrir o app por engano
+            CandidateView.ToolbarAction.TRANSLATE -> Toast.makeText(this, "Tradução ainda não disponível", Toast.LENGTH_SHORT).show()
+            CandidateView.ToolbarAction.SETTINGS -> openMainActivity()
+            CandidateView.ToolbarAction.MIC -> onMicTapped()
+            CandidateView.ToolbarAction.UNDO -> performUndo()
+            CandidateView.ToolbarAction.THEME -> cycleTheme()
+            CandidateView.ToolbarAction.SHARE -> shareCurrentText()
+        }
+    }
+
+    /** Arraste: soltar na barra fixa a ferramenta; soltar da barra no painel a devolve. */
+    private fun handleToolDrag(
+        action: CandidateView.ToolbarAction, rawX: Float, rawY: Float, phase: DragPhase, fromBar: Boolean
+    ) {
+        if (phase == DragPhase.MOVE) {
+            val origin = IntArray(2)
+            (dragGhost.parent as View).getLocationOnScreen(origin)
+            dragGhost.setImageDrawable(candidateView.iconFor(action)?.constantState?.newDrawable()?.mutate()?.apply {
+                setTintList(null)
+                setTint(Color.WHITE)
+            })
+            // o ícone fica acima do dedo para continuar visível
+            dragGhost.translationX = rawX - origin[0] - dragGhost.width / 2f
+            dragGhost.translationY = (rawY - origin[1] - dragGhost.height * 1.5f).coerceAtLeast(0f)
+            dragGhost.visibility = View.VISIBLE
+            return
+        }
+        dragGhost.visibility = View.GONE
+        if (phase != DragPhase.DROP) return
+        val bar = IntArray(2)
+        candidateView.getLocationOnScreen(bar)
+        val margin = 16 * resources.displayMetrics.density
+        val overBar = rawY <= bar[1] + candidateView.height + margin && rawY >= bar[1] - margin
+        val current = candidateView.getToolbarOrder()
+        val next = when {
+            overBar -> ToolbarLayout.pin(current, action, candidateView.slotAt(rawX - bar[0]))
+            fromBar && rawY > bar[1] + candidateView.height -> ToolbarLayout.unpin(current, action)
+            else -> current
+        }
+        if (next != current) {
+            candidateView.setToolbarOrder(next)
+            prefs.toolbarOrder = CandidateView.serializeOrder(next)
+            toolsPanel.invalidate()
+        }
+    }
 
     private fun toggleMorePanel() {
         if (panelMode == PanelMode.MORE || panelMode == PanelMode.EMOJI) {
@@ -937,24 +978,28 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     private fun showKeyboardPanel() {
         panelMode = PanelMode.KEYBOARD
         keyboardView.visibility = android.view.View.VISIBLE
-        morePanel.visibility = android.view.View.GONE
+        toolsPanel.visibility = android.view.View.GONE
         emojiPanel.visibility = android.view.View.GONE
         candidateView.menuOpen = false
+        candidateView.setToolsOpen(false)
     }
 
     private fun showMorePanel() {
         panelMode = PanelMode.MORE
         keyboardView.visibility = android.view.View.GONE
-        morePanel.visibility = android.view.View.VISIBLE
+        toolsPanel.visibility = android.view.View.VISIBLE
         emojiPanel.visibility = android.view.View.GONE
         candidateView.menuOpen = true
+        candidateView.setToolsOpen(true)
+        toolsPanel.arm()
     }
 
     private fun showEmojiPanel() {
         panelMode = PanelMode.EMOJI
         emojiPanel.arm()
+        candidateView.setToolsOpen(false)
         keyboardView.visibility = android.view.View.GONE
-        morePanel.visibility = android.view.View.GONE
+        toolsPanel.visibility = android.view.View.GONE
         emojiPanel.visibility = android.view.View.VISIBLE
         candidateView.menuOpen = true
     }
@@ -963,7 +1008,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         val palette = KeyboardTheme.get(prefs.themeId)
         if (::keyboardView.isInitialized) keyboardView.applyPalette(palette)
         if (::candidateView.isInitialized) candidateView.applyPalette(palette)
-        if (::morePanel.isInitialized) morePanel.applyPalette(palette)
+        if (::toolsPanel.isInitialized) toolsPanel.applyPalette(palette)
         if (::emojiPanel.isInitialized) emojiPanel.applyPalette(palette)
         if (::contentFrame.isInitialized) {
             // fundo do root já no candidate; contentFrame transparente
