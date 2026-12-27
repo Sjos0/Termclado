@@ -6,4 +6,5 @@
 -->
 <full-backup-content>
     <exclude domain="sharedpref" path="teclado_pt_br_prefs.xml" />
+    <exclude domain="file" path="clipboard/" />
 </full-backup-content>

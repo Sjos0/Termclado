@@ -7,8 +7,10 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="teclado_pt_br_prefs.xml" />
+        <exclude domain="file" path="clipboard/" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="teclado_pt_br_prefs.xml" />
+        <exclude domain="file" path="clipboard/" />
     </device-transfer>
 </data-extraction-rules>
