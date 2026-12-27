@@ -12,6 +12,7 @@ import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -22,6 +23,17 @@ import org.robolectric.shadows.ShadowSystemClock
 @Config(sdk = [34])
 class ClipboardPanelTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
+
+    /** O relógio simulado recomeça a cada teste, mas a trava global não: cada um parte mais à frente. */
+    @Before
+    fun isolar() {
+        horas += 1
+        ShadowSystemClock.advanceBy(java.time.Duration.ofHours(horas))
+    }
+
+    private companion object {
+        var horas = 0L
+    }
 
     private fun avancar(ms: Long) = ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(ms))
 
