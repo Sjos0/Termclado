@@ -23,20 +23,20 @@ import org.robolectric.shadows.ShadowSystemClock
 class ClipboardPanelTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
 
-    private fun wait(ms: Long) = ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(ms))
+    private fun avancar(ms: Long) = ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(ms))
 
     private fun View.all(): List<View> =
         listOf(this) + ((this as? ViewGroup)?.let { g -> (0 until g.childCount).flatMap { g.getChildAt(it).all() } } ?: emptyList())
 
     private fun View.tap(tag: String) {
-        wait(100)
+        avancar(100)
         all().first { it.tag == tag }.performClick()
     }
 
     private fun panel(vararg texts: String) = ClipboardPanelView(context).also { p ->
         p.arm()
         p.show(texts.mapIndexed { i, t -> Clip(i + 1L, t, 0) }, true)
-        wait(400)
+        avancar(400)
     }
 
     @Test
@@ -53,7 +53,7 @@ class ClipboardPanelTest {
         val colados = ArrayList<String>()
         p.onPaste = { colados.add(it.text) }
         p.tap("clip:1")
-        wait(30)
+        avancar(30)
         p.all().first { it.tag == "clip:1" }.performClick()
         assertEquals(listOf("a"), colados)
     }
