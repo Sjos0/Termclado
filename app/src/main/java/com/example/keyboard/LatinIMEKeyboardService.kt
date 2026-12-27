@@ -1,5 +1,6 @@
 package com.example.keyboard
 
+import com.example.TapGate
 import com.example.onTap
 
 import com.example.UpdateNotifier
@@ -55,9 +56,18 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     private lateinit var emojiPanel: EmojiPanelView
     private var panelMode: PanelMode = PanelMode.KEYBOARD
 
-    private enum class PanelMode { KEYBOARD, MORE, EMOJI, CURSOR }
+    private enum class PanelMode { KEYBOARD, MORE, EMOJI, CURSOR, CLIPBOARD }
 
     private val history = EditHistory()
+    private lateinit var clipStore: ClipStore
+    private lateinit var clipPanel: ClipboardPanelView
+    private lateinit var editorBar: LinearLayout
+    private lateinit var editorText: android.widget.TextView
+    private var editor: TextEditBuffer? = null
+    private var editingId = 0L
+    private var pillClip: Clip? = null
+    private var shotThumb: android.graphics.Bitmap? = null
+    private val clipListener = android.content.ClipboardManager.OnPrimaryClipChangedListener { captureClip() }
     private lateinit var cursorPanel: CursorPanelView
 
     private var amplitudeView: TextView? = null
@@ -99,6 +109,8 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         EmojiSuggestions.init(this)
         prefs = KeyboardPreferences(this)
         NativeEngine.init(this)
+        clipStore = ClipStore(this)
+        clipboard().addPrimaryClipChangedListener(clipListener)
     }
 
     override fun onCreateInputView(): View {
@@ -117,7 +129,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             }
             onGridClick = { toggleMorePanel() }
             onToolDrag = { a, x, y, phase -> handleToolDrag(a, x, y, phase, fromBar = true) }
-            onScreenshotClick = { insertScreenshot() }
+            onScreenshotClick = { if (pillClip != null) pastePill() else insertScreenshot() }
             onPillDismiss = { dismissPill() }
             onAutofillClick = { fillWithAutofill() }
             onToolbarActionClickListener = { action -> runTool(action) }
@@ -150,6 +162,21 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             onKey = { onCursorKey(it) }
         }
 
+        clipPanel = ClipboardPanelView(this).apply {
+            visibility = android.view.View.GONE
+            imagesDir = clipStore.images
+            onPaste = { pasteClip(it) }
+            onPastePart = { pasteText(it) }
+            onPin = { clipStore.togglePin(it); refreshClips() }
+            onDelete = { clipStore.delete(it); refreshClips() }
+            onEdit = { startEditing(it) }
+            onToggle = {
+                prefs.clipHistoryOn = !prefs.clipHistoryOn
+                if (!prefs.clipHistoryOn) clipStore.clearUnpinned()
+                refreshClips()
+            }
+        }
+
         contentFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -178,7 +205,12 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         cursorPanel.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, kbH)
         contentFrame.addView(cursorPanel)
 
+        clipPanel.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, kbH)
+        contentFrame.addView(clipPanel)
+        buildEditorBar()
+
         root.addView(candidateView)
+        root.addView(editorBar)
         root.addView(contentFrame)
 
         // Camada por cima de tudo, só para o ícone que acompanha o dedo no arraste
@@ -240,7 +272,9 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         UpdateNotifier.maybeCheck(this, voiceScope)
         keyboardView.vibrateEnabled = prefs.vibrateOnPress
         applyCurrentTheme()
+        if (editor != null) stopEditing(save = false)
         if (panelMode != PanelMode.KEYBOARD) showKeyboardPanel()
+        captureClip()
 
         if (info != null) {
             updateEnterActionLabel(info)
@@ -288,6 +322,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
 
     override fun onKey(code: Int, text: String?) {
         if (::candidateView.isInitialized) candidateView.setToolsOpen(false)
+        editor?.let { typeInEditor(it, code, text); return }
         val ic = currentInputConnection ?: return
         lastAutoCorrection = null // Qualquer digitação descarta a janela de desfazer autocorreção
 
@@ -359,6 +394,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     }
 
     override fun onAccentKey() {
+        editor?.let { it.accent(); renderEditor(); return }
         val ic = currentInputConnection ?: return
         val next = charBeforeCursor()?.let { AccentCycle.next(it) } ?: return
         lastAutoCorrection = null
@@ -382,6 +418,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     }
 
     override fun onEmojiKey() {
+        if (editor != null) return
         commitComposingText()
         showEmojiPanel()
     }
@@ -416,6 +453,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     }
 
     override fun onBackspace() {
+        editor?.let { it.backspace(); renderEditor(); return }
         val ic = currentInputConnection ?: return
         if (isDirectInput()) {
             composingWord.setLength(0)
@@ -495,6 +533,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     }
 
     override fun onActionKey() {
+        editor?.let { it.insert("\n"); renderEditor(); return }
         val ic = currentInputConnection ?: return
         commitComposingText()
         if (isDirectInput()) {
@@ -539,7 +578,12 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
             val thumb = shot?.let { ScreenshotSource.thumbnail(this, it) }
             mainHandler.post {
                 currentShot = shot
-                candidateView.setScreenshot(if (shot != null) "Captura de tela" else null, thumb)
+                shotThumb = thumb
+                updatePill()
+                if (shot != null && shot.uri.toString() != prefs.lastShotSaved && prefs.clipHistoryOn) {
+                    prefs.lastShotSaved = shot.uri.toString()
+                    saveImage(shot.uri, System.currentTimeMillis())
+                }
             }
         }.start()
     }
@@ -550,7 +594,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         // usada: não volta a aparecer
         prefs.dismissedShot = shot.uri.toString()
         currentShot = null
-        candidateView.setScreenshot(null, null)
+        updatePill()
         val ic = currentInputConnection ?: return
         val info = currentInputEditorInfo ?: return
         // Declara os tipos de imagem no EditorInfo deste campo (sem isso o app não recebe imagens)
@@ -820,6 +864,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         toolsPanel.visibility = View.GONE
         emojiPanel.visibility = View.GONE
         cursorPanel.visibility = View.GONE
+        clipPanel.visibility = View.GONE
 
         val overlay = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#1B2327"))
@@ -915,7 +960,12 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         }
         if (::keyboardView.isInitialized) {
             cursorPanel.visibility = View.GONE
+            clipPanel.visibility = View.GONE
             when (panelMode) {
+                PanelMode.CLIPBOARD -> {
+                    clipPanel.visibility = View.VISIBLE
+                    keyboardView.visibility = View.GONE
+                }
                 PanelMode.CURSOR -> {
                     cursorPanel.visibility = View.VISIBLE
                     keyboardView.visibility = View.GONE
@@ -946,7 +996,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         when (action) {
             CandidateView.ToolbarAction.MENU -> toggleMorePanel()
             CandidateView.ToolbarAction.CURSOR -> showCursorPanel()
-            CandidateView.ToolbarAction.CLIPBOARD -> pasteClipboard()
+            CandidateView.ToolbarAction.CLIPBOARD -> showClipboardPanel()
             // Tradução ainda não existe: avisa em vez de abrir o app por engano
             CandidateView.ToolbarAction.TRANSLATE -> Toast.makeText(this, "Tradução ainda não disponível", Toast.LENGTH_SHORT).show()
             CandidateView.ToolbarAction.SETTINGS -> openMainActivity()
@@ -995,6 +1045,10 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     }
 
     private fun toggleMorePanel() {
+        if (editor != null) {
+            stopEditing(save = false)
+            return
+        }
         if (panelMode != PanelMode.KEYBOARD) {
             showKeyboardPanel()
         } else {
@@ -1011,9 +1065,11 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         candidateView.setToolsOpen(false)
         candidateView.bare = false
         cursorPanel.visibility = View.GONE
+        clipPanel.visibility = View.GONE
     }
 
     private fun showMorePanel() {
+        clipPanel.visibility = View.GONE
         cursorPanel.visibility = View.GONE
         candidateView.bare = false
         panelMode = PanelMode.MORE
@@ -1026,6 +1082,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
     }
 
     private fun showEmojiPanel() {
+        clipPanel.visibility = View.GONE
         cursorPanel.visibility = View.GONE
         candidateView.bare = false
         panelMode = PanelMode.EMOJI
@@ -1044,6 +1101,7 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         if (::toolsPanel.isInitialized) toolsPanel.applyPalette(palette)
         if (::emojiPanel.isInitialized) emojiPanel.applyPalette(palette)
         if (::cursorPanel.isInitialized) cursorPanel.applyPalette(palette)
+        if (::clipPanel.isInitialized) clipPanel.applyPalette(palette)
         if (::contentFrame.isInitialized) {
             // fundo do root já no candidate; contentFrame transparente
         }
@@ -1241,17 +1299,235 @@ class LatinIMEKeyboardService : InputMethodService(), KeyboardView.OnKeyboardAct
         candidateView.bare = true
     }
 
+    private fun clipboard() =
+        getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+
+    /** Guarda a cópia atual, uma única vez. Cópias marcadas como sensíveis ficam de fora. */
+    private fun captureClip() {
+        if (!prefs.clipHistoryOn) return
+        try {
+            val data = clipboard().primaryClip ?: return
+            if (data.itemCount == 0) return
+            if (data.description.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true) return
+            val item = data.getItemAt(0)
+            val time = data.description.timestamp.takeIf { it > 0 } ?: System.currentTimeMillis()
+            val uri = item.uri
+            val seen = "${data.description.timestamp}:${(item.text?.toString() ?: uri?.toString()).hashCode()}"
+            if (seen == prefs.lastClipSeen) return
+            prefs.lastClipSeen = seen
+            if (uri != null && data.description.hasMimeType("image/*")) {
+                saveImage(uri, time)
+            } else {
+                clipStore.add(item.text?.toString() ?: return, time)
+                refreshClips()
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("Clipboard", "não foi possível ler a cópia", e)
+        }
+    }
+
+    /** Copia a imagem para o app, porque a permissão de leitura do original é temporária. */
+    private fun saveImage(uri: android.net.Uri, time: Long) {
+        Thread {
+            val tmp = java.io.File(clipStore.images, "${System.nanoTime()}.tmp")
+            val name = try {
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                var total = 0L
+                contentResolver.openInputStream(uri)!!.use { input ->
+                    tmp.outputStream().use { out ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            total += n
+                            require(total <= 10_000_000) { "imagem grande demais" }
+                            digest.update(buf, 0, n)
+                            out.write(buf, 0, n)
+                        }
+                    }
+                }
+                val ext = if (contentResolver.getType(uri) == "image/jpeg") "jpg" else "png"
+                digest.digest().take(12).joinToString("") { "%02x".format(it) } + "." + ext
+            } catch (e: Exception) {
+                tmp.delete()
+                null
+            }
+            mainHandler.post {
+                if (name != null && tmp.renameTo(java.io.File(clipStore.images, name))) {
+                    clipStore.add("Imagem", time, name)
+                    refreshClips()
+                }
+            }
+        }.start()
+    }
+
+    private fun refreshClips() {
+        if (::clipPanel.isInitialized) clipPanel.show(clipStore.list(), prefs.clipHistoryOn)
+        updatePill()
+    }
+
+    private fun pillKey(c: Clip) = "${c.id}:${c.time}"
+
+    /** A cópia mais recente ainda não usada tem prioridade sobre a captura de tela. */
+    private fun updatePill() {
+        if (!::candidateView.isInitialized) return
+        val latest = if (prefs.clipHistoryOn) clipStore.list().maxByOrNull { it.time } else null
+        pillClip = latest?.takeIf { it.image == null && pillKey(it) != prefs.clipPillDone }
+        val clip = pillClip
+        if (clip != null) {
+            val flat = clip.text.replace('\n', ' ').trim()
+            val short = if (flat.length > 16) flat.take(15) + "…" else flat
+            candidateView.setScreenshot(short, null)
+        } else {
+            candidateView.setScreenshot(if (currentShot != null) "Captura de tela" else null, shotThumb)
+        }
+    }
+
+    private fun pastePill() {
+        val clip = pillClip ?: return
+        prefs.clipPillDone = pillKey(clip)
+        pasteText(clip.text)
+        updatePill()
+    }
+
+    private fun showClipboardPanel() {
+        captureClip()
+        commitComposingText()
+        showKeyboardPanel()
+        panelMode = PanelMode.CLIPBOARD
+        keyboardView.visibility = View.GONE
+        clipPanel.visibility = View.VISIBLE
+        clipPanel.arm()
+        refreshClips()
+        candidateView.menuOpen = true
+        candidateView.bare = true
+    }
+
+    /** Cola, volta às letras e ignora o toque repetido. */
+    private fun pasteText(value: String) {
+        val ic = currentInputConnection ?: return
+        TapGate.shared.block(android.os.SystemClock.uptimeMillis())
+        commitComposingText()
+        remember("colar")
+        ic.commitText(value, 1)
+        if (panelMode == PanelMode.CLIPBOARD) showKeyboardPanel()
+    }
+
+    private fun pasteClip(clip: Clip) {
+        val image = clip.image
+        if (image == null) {
+            prefs.clipPillDone = pillKey(clip)
+            pasteText(clip.text)
+            updatePill()
+            return
+        }
+        TapGate.shared.block(android.os.SystemClock.uptimeMillis())
+        val ic = currentInputConnection ?: return
+        val info = currentInputEditorInfo ?: return
+        val mime = if (image.endsWith(".jpg")) "image/jpeg" else "image/png"
+        val accepts = androidx.core.view.inputmethod.EditorInfoCompat.getContentMimeTypes(info)
+            .any { ClipDescription.compareMimeTypes(mime, it) }
+        val uri = androidx.core.content.FileProvider.getUriForFile(
+            this, "$packageName.fileprovider", java.io.File(clipStore.images, image))
+        val ok = accepts && InputConnectionCompat.commitContent(
+            ic, info, InputContentInfoCompat(uri, ClipDescription("Imagem", arrayOf(mime)), null),
+            InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION, null)
+        if (ok) showKeyboardPanel()
+        else Toast.makeText(this, "Este app não aceita imagem pelo teclado", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun buildEditorBar() {
+        val d = resources.displayMetrics.density
+        editorText = android.widget.TextView(this).apply {
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            maxLines = 4
+            movementMethod = android.text.method.ScrollingMovementMethod()
+            setPadding((12 * d).toInt(), (8 * d).toInt(), (12 * d).toInt(), (8 * d).toInt())
+            // toque no texto posiciona o cursor
+            setOnTouchListener { _, e ->
+                if (e.actionMasked == android.view.MotionEvent.ACTION_UP) editor?.let { buffer ->
+                    val offset = getOffsetForPosition(e.x, e.y)
+                    buffer.cursor = if (offset > buffer.cursor) offset - 1 else offset
+                    renderEditor()
+                }
+                true
+            }
+        }
+        fun button(label: String, click: () -> Unit) = android.widget.TextView(this).apply {
+            text = label
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            gravity = android.view.Gravity.CENTER
+            onTap { click() }
+        }
+        val actions = LinearLayout(this).apply {
+            addView(button("Cancelar") { stopEditing(save = false) }, LinearLayout.LayoutParams(0, (40 * d).toInt(), 1f))
+            addView(button("Salvar") { stopEditing(save = true) }, LinearLayout.LayoutParams(0, (40 * d).toInt(), 1f))
+        }
+        editorBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            addView(editorText)
+            addView(actions)
+        }
+    }
+
+    private fun startEditing(id: Long) {
+        val clip = clipStore.find(id) ?: return
+        showKeyboardPanel()
+        editingId = id
+        editor = TextEditBuffer(clip.text)
+        editorBar.visibility = View.VISIBLE
+        candidateView.menuOpen = true
+        candidateView.bare = true
+        renderEditor()
+    }
+
+    private fun stopEditing(save: Boolean) {
+        val buffer = editor ?: return
+        if (save && !clipStore.edit(editingId, buffer.text)) {
+            Toast.makeText(this, "O texto não pode ficar vazio", Toast.LENGTH_SHORT).show()
+            return
+        }
+        editor = null
+        editorBar.visibility = View.GONE
+        showClipboardPanel()
+    }
+
+    private fun renderEditor() {
+        val buffer = editor ?: return
+        editorText.text = buffer.text.substring(0, buffer.cursor) + "|" + buffer.text.substring(buffer.cursor)
+        keyboardView.accentPreview = buffer.before()?.let { AccentCycle.next(it) }?.toString()
+    }
+
+    private fun typeInEditor(buffer: TextEditBuffer, code: Int, text: String?) {
+        if (code == KeyboardView.CODE_SPACE) {
+            buffer.insert(" ")
+        } else if (text != null) {
+            buffer.insert(if (keyboardView.shiftState != KeyboardView.SHIFT_OFF) text.uppercase() else text.lowercase())
+            if (keyboardView.shiftState == KeyboardView.SHIFT_ON) keyboardView.shiftState = KeyboardView.SHIFT_OFF
+        }
+        renderEditor()
+    }
+
     private fun dismissPill() {
         if (pendingAutofill != null) {
             clearAutofill()
         } else {
-            currentShot?.let { prefs.dismissedShot = it.uri.toString() }
-            currentShot = null
-            candidateView.setScreenshot(null, null)
+            val clip = pillClip
+            if (clip != null) {
+                prefs.clipPillDone = pillKey(clip)
+            } else {
+                currentShot?.let { prefs.dismissedShot = it.uri.toString() }
+                currentShot = null
+            }
+            updatePill()
         }
     }
 
     override fun onDestroy() {
+        clipboard().removePrimaryClipChangedListener(clipListener)
         mainHandler.removeCallbacks(amplitudeRunnable)
         voiceHelper?.cancel()
         hideRecordingOverlay()

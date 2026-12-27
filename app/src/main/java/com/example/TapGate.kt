@@ -19,6 +19,13 @@ class TapGate(private val windowMs: Long = WINDOW_MS) {
         return true
     }
 
+    /** Abre uma nova janela a partir de [nowMs] (ex.: ao soltar o dedo que colou um item). */
+    @Synchronized
+    fun block(nowMs: Long) {
+        hasAccepted = true
+        lastAcceptedMs = nowMs
+    }
+
     companion object {
         const val WINDOW_MS = 80L
         val shared = TapGate()

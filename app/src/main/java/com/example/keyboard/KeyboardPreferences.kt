@@ -38,6 +38,24 @@ class KeyboardPreferences(context: Context) {
         get() = prefs.getInt("theme_id", 0).coerceIn(0, KeyboardTheme.palettes.lastIndex)
         set(value) = prefs.edit().putInt("theme_id", value.coerceIn(0, KeyboardTheme.palettes.lastIndex)).apply()
 
+    var clipHistoryOn: Boolean
+        get() = prefs.getBoolean("clip_history_on", true)
+        set(value) = prefs.edit().putBoolean("clip_history_on", value).apply()
+
+    /** Última cópia já vista, para não recolocar um item apagado. */
+    var lastClipSeen: String
+        get() = prefs.getString("clip_seen", "") ?: ""
+        set(value) = prefs.edit().putString("clip_seen", value).apply()
+
+    var lastShotSaved: String
+        get() = prefs.getString("clip_shot", "") ?: ""
+        set(value) = prefs.edit().putString("clip_shot", value).apply()
+
+    /** Cópia já usada ou dispensada na pílula. */
+    var clipPillDone: String
+        get() = prefs.getString("clip_pill_done", "") ?: ""
+        set(value) = prefs.edit().putString("clip_pill_done", value).apply()
+
     /** Captura já usada ou dispensada na pílula. */
     var dismissedShot: String
         get() = prefs.getString("dismissed_shot", "") ?: ""
